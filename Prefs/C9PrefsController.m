@@ -94,6 +94,17 @@ static UIColor *C9Color(NSString *hex) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+#pragma mark Troubleshooting
+
+- (void)exportScreenLayout:(PSSpecifier *)specifier {
+    C9Post("com.classic9/screenDump");
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Screen Layout in 10 Seconds"
+        message:@"Within 10 seconds, open the screen that needs fixing (lock screen, passcode, music player, Spotlight or a call) and leave it open. A short vibration means it is saved.\n\nFiles: /var/mobile/Documents/classic9-screen-*.txt"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 #pragma mark Common
 
 - (void)respring:(PSSpecifier *)specifier {

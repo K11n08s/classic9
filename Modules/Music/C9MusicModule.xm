@@ -73,6 +73,8 @@ static void C9UpdateProgress(void) {
     [player setElapsed:elapsed duration:duration];
 }
 
+static void C9UpdateStockPlayer(UIView *root);
+
 static void C9MusicRefresh(void) {
     CSMainPageView *page = mainPage;
     if (!page) return;
@@ -89,6 +91,7 @@ static void C9MusicRefresh(void) {
     }
 
     BOOL show = C9PlayerShouldShow();
+    if (page.window) C9UpdateStockPlayer(page.window);
     if (!show) {
         [player removeFromSuperview];
         [backdrop removeFromSuperview];
@@ -120,6 +123,55 @@ static void C9MusicRefresh(void) {
     } else if (!isPlaying) {
         [progressTimer invalidate];
         progressTimer = nil;
+    }
+}
+
+#pragma mark - Stock player
+
+static NSHashTable<UIView *> *hiddenStockViews;
+
+static BOOL C9IsStockPlayerClass(NSString *name) {
+    if ([name hasPrefix:@"C9"]) return NO;
+    return [name hasPrefix:@"MRU"] || [name containsString:@"NowPlaying"] || [name containsString:@"MediaControls"];
+}
+
+// Outermost stock media views under `view`.
+static void C9CollectStockPlayers(UIView *view, NSInteger depth, NSMutableArray<UIView *> *found) {
+    if (!view || depth > 18 || view == player) return;
+    if (C9IsStockPlayerClass(NSStringFromClass([view class]))) {
+        [found addObject:view];
+        return;
+    }
+    for (UIView *subview in view.subviews) C9CollectStockPlayers(subview, depth + 1, found);
+}
+
+// Hides the stock player with the platter around it, so no empty box is left.
+// Live Activities in the same list stay visible.
+static void C9UpdateStockPlayer(UIView *root) {
+    if (!hiddenStockViews) hiddenStockViews = [NSHashTable weakObjectsHashTable];
+    if (!C9PlayerShouldShow()) {
+        for (UIView *view in hiddenStockViews) view.hidden = NO;
+        [hiddenStockViews removeAllObjects];
+        return;
+    }
+    NSMutableArray<UIView *> *found = [NSMutableArray array];
+    C9CollectStockPlayers(root, 0, found);
+    for (UIView *media in found) {
+        // Climb to the list item holding the player: stop at lists, scroll views
+        // and anything clearly larger than the player.
+        UIView *item = media;
+        for (UIView *parent = media.superview; parent && parent != root; parent = parent.superview) {
+            NSString *name = NSStringFromClass([parent class]);
+            if ([parent isKindOfClass:[UIScrollView class]] || [parent isKindOfClass:[UIStackView class]] ||
+                [name containsString:@"ListView"] || [name isEqualToString:@"CSMainPageView"]) break;
+            if (parent.bounds.size.width > item.bounds.size.width + 40.0 ||
+                parent.bounds.size.height > item.bounds.size.height + 120.0) break;
+            item = parent;
+        }
+        if (!item.hidden) {
+            item.hidden = YES;
+            [hiddenStockViews addObject:item];
+        }
     }
 }
 
@@ -163,27 +215,14 @@ static void C9FetchNowPlaying(void) {
 }
 %end
 
-// Hide the stock lock screen player; other adjunct items (Live Activities) stay.
-%hook CSAdjunctItemView
-- (void)layoutSubviews {
-    %orig;
-    BOOL isMediaPlayer = NO;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:self];
-    for (NSInteger visited = 0; queue.count && visited < 200 && !isMediaPlayer; visited++) {
-        UIView *view = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        NSString *name = NSStringFromClass([view class]);
-        if ([name containsString:@"NowPlaying"] || [name hasPrefix:@"MRU"]) isMediaPlayer = YES;
-        [queue addObjectsFromArray:view.subviews];
-    }
-    if (isMediaPlayer) self.hidden = YES;
-}
-%end
-
 %hook CSCoverSheetViewController
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
     C9FetchNowPlaying();
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    C9UpdateStockPlayer(self.view);
 }
 %end
 

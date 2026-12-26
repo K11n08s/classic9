@@ -27,6 +27,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Dark Background replaces the gray backdrop with black. To use a blurred picture instead, put it at /var/mobile/Library/classic9/call-background.jpg.</string>
 			<key>label</key>
 			<string>Appearance</string>
 		</dict>
@@ -71,6 +73,20 @@
 			<string>callClassicLayout</string>
 			<key>label</key>
 			<string>iOS 9 Button Layout</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>callDarkBackground</string>
+			<key>label</key>
+			<string>Dark Background</string>
 		</dict>
 		<dict>
 			<key>cell</key>

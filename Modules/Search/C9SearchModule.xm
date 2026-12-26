@@ -82,6 +82,6 @@ static void C9MoveSearchBarToTop(UIViewController *controller) {
 
 %ctor {
     if (!(C9IsSpotlight() || C9IsSpringBoard())) return;
-    if (!C9TweakEnabled() || !C9SettingBool(@"searchEnabled", YES)) return;
+    if (!C9TweakEnabled() || !C9SettingBool(@"searchEnabled", NO)) return;
     %init(C9Search);
 }

@@ -20,6 +20,7 @@ extern NSString *const C9PrefsDomain;
 #define C9_NOTIFY_TEST_BANNER     "com.classic9/testBanner"
 #define C9_NOTIFY_DEBUG_ARM       "com.classic9/debugArm"
 #define C9_NOTIFY_CALL_DUMP_ARM   "com.classic9/callDumpArm"
+#define C9_NOTIFY_SCREEN_DUMP     "com.classic9/screenDump"
 
 // Posted in-process (NSNotificationCenter) when settings were reloaded.
 extern NSString *const C9SettingsDidChangeNotification;

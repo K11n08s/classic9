@@ -1,0 +1,11 @@
+Package: com.classic9.locksound
+Name: classic9: Lock Sound
+Version: 2.3.0
+Architecture: iphoneos-arm64
+Description: Plays your own sound when the device locks. Part of classic9 for iOS 15-17.
+Maintainer: classic9
+Author: classic9
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)
+Conflicts: com.classic9, com.stu17x.slidetounlock17x, com.stu17x.slider, com.stu17x.notifications, com.stu17x.locksound
+Replaces: com.classic9, com.stu17x.slidetounlock17x, com.stu17x.slider, com.stu17x.notifications, com.stu17x.locksound

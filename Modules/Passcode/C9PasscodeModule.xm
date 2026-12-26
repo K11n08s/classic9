@@ -15,7 +15,7 @@ static void C9CollectKeys(UIView *view, NSInteger depth, NSMutableArray<UIContro
     if (!view || depth > 8) return;
     if ([view isKindOfClass:[UIControl class]]) {
         CGSize size = view.bounds.size;
-        BOOL keySized = size.width >= 60.0 && size.width <= 100.0 && fabs(size.width - size.height) < 8.0;
+        BOOL keySized = size.width >= 50.0 && size.width <= 120.0 && fabs(size.width - size.height) < 12.0;
         if (keySized) {
             [keys addObject:(UIControl *)view];
             return;
@@ -39,22 +39,45 @@ static void C9ThinDigits(UIView *view, NSInteger depth) {
     }
 }
 
+static void C9StyleKey(UIControl *key);
+
 static void C9StylePasscodePad(UIView *pad) {
     NSMutableArray<UIControl *> *keys = [NSMutableArray array];
     C9CollectKeys(pad, 0, keys);
-    for (UIControl *key in keys) {
-        C9ApplyRingStyle(key, key.bounds.size.width);
-        C9AddTouchHighlight(key);
-        if (thinDigits) C9ThinDigits(key, 0);
-    }
+    for (UIControl *key in keys) C9StyleKey(key);
+}
+
+static void C9StyleKey(UIControl *key) {
+    CGSize size = key.bounds.size;
+    if (size.width < 50.0 || size.width > 120.0) return; // not laid out yet
+    C9ApplyRingStyle(key, MIN(size.width, size.height));
+    C9AddTouchHighlight(key);
+    if (thinDigits) C9ThinDigits(key, 0);
 }
 
 %group C9Passcode
 
+// Keys are sized after the keypad lays out, so style them in their own layout
+// pass, and once more on the next run loop for the keypad as a whole.
 %hook SBUIPasscodeLockNumberPad
 - (void)layoutSubviews {
     %orig;
-    C9StylePasscodePad(self);
+    __weak UIView *weakPad = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ C9StylePasscodePad(weakPad); });
+}
+%end
+
+%hook SBPasscodeNumberPadButton
+- (void)layoutSubviews {
+    %orig;
+    C9StyleKey((UIControl *)self);
+}
+%end
+
+%hook TPNumberPadButton
+- (void)layoutSubviews {
+    %orig;
+    C9StyleKey((UIControl *)self);
 }
 %end
 

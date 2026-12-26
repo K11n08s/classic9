@@ -1,8 +1,11 @@
 // Slider module: iOS 9 "slide to unlock" on the lock screen.
 //
 // How unlocking works: the cover sheet is a horizontal pager whose left page
-// (the widgets page) is kept empty while locked. Swiping right onto that page
-// asks SpringBoard to unlock, which brings up Face ID or the passcode.
+// is the widgets page. On iOS 17 that page has its own blurred background, and
+// unlocking while it is showing leaves the blur over the home screen for over
+// a second. So once the lock screen has been dragged far enough to the right,
+// the drag is ended, the pager returns to the main page without animation and
+// only then is the unlock requested (Face ID or the passcode).
 
 #import "C9Core.h"
 #import "C9SlideView.h"
@@ -10,6 +13,8 @@
 // Slider center measured from the bottom, as a fraction of the screen height.
 static const CGFloat kSliderCenterFromBottom = 0.12;
 static const CGFloat kSliderBandHeight = 120.0;
+// How far (fraction of the screen width) the lock screen must be dragged to unlock.
+static const CGFloat kUnlockDistance = 0.3;
 
 static BOOL sliderEnabled;
 static BOOL showChevron;
@@ -19,6 +24,7 @@ static NSString *sliderText;
 static UIColor *sliderColor;
 
 static BOOL onLockScreen = YES;
+static BOOL unlockPending = NO;
 
 static __weak CSMainPageView *mainPage;
 static __weak CSScrollView *pager;
@@ -81,6 +87,21 @@ static void C9ShowMainPage(BOOL animated) {
     }
 }
 
+static void C9SlideUnlock(CSScrollView *scrollView) {
+    if (unlockPending) return;
+    unlockPending = YES;
+    // Toggling the pan gesture ends the current drag.
+    scrollView.panGestureRecognizer.enabled = NO;
+    scrollView.panGestureRecognizer.enabled = YES;
+    C9ShowMainPage(NO);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        C9RequestUnlock();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            unlockPending = NO;
+        });
+    });
+}
+
 static void C9HideView(UIView *view) {
     view.alpha = 0.0;
     view.hidden = YES;
@@ -108,10 +129,18 @@ static void C9HideView(UIView *view) {
     %orig;
     pager = self;
 }
+- (void)setContentOffset:(CGPoint)offset {
+    %orig;
+    if (!onLockScreen || unlockPending || !self.isDragging) return;
+    CGFloat width = self.bounds.size.width;
+    // The main page is the second page and rests at x = width.
+    if (width > 0.0 && offset.x < width * (1.0 - kUnlockDistance) && C9IsUILocked()) C9SlideUnlock(self);
+}
 - (void)_bs_didEndScrolling {
     %orig;
+    // A fast flick can reach the widgets page before the drag check runs.
     BOOL onWidgetsPage = self.currentPageIndex == 0 && [self pageRelativeScrollOffset] < 0.5;
-    if (onLockScreen && C9IsUILocked() && onWidgetsPage) C9RequestUnlock();
+    if (onLockScreen && C9IsUILocked() && onWidgetsPage) C9SlideUnlock(self);
 }
 %end
 

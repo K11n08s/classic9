@@ -29,12 +29,14 @@ typedef NS_ENUM(NSInteger, C9CallRole) {
 static BOOL classicButtons;
 static BOOL classicLayout;
 static BOOL nameFirst;
+static BOOL darkBackground;
 static BOOL dumpArmed;
 
 static void C9CallReadSettings(void) {
     classicButtons = C9SettingBool(@"callRingButtons", YES);
     classicLayout = C9SettingBool(@"callClassicLayout", YES);
     nameFirst = C9SettingBool(@"callNameFirst", YES);
+    darkBackground = C9SettingBool(@"callDarkBackground", YES);
 }
 
 #pragma mark - Finding things
@@ -130,6 +132,62 @@ static void C9MoveCenter(UIView *view, CGPoint target, UIView *root, UILabel *ca
     caption.transform = move;
 }
 
+#pragma mark - Background
+
+static const void *kBackgroundKey = &kBackgroundKey;
+static NSString *const kCustomBackgroundFolder = @"/var/mobile/Library/classic9";
+
+static BOOL C9ContainsContent(UIView *view, NSInteger depth) {
+    if (!view || depth > 8) return NO;
+    if ([view isKindOfClass:[UILabel class]] || [view isKindOfClass:[UIControl class]]) return YES;
+    for (UIView *subview in view.subviews) if (C9ContainsContent(subview, depth + 1)) return YES;
+    return NO;
+}
+
+static UIImage *C9CustomCallBackground(void) {
+    for (NSString *name in @[@"call-background.jpg", @"call-background.jpeg", @"call-background.png"]) {
+        UIImage *image = [UIImage imageWithContentsOfFile:[kCustomBackgroundFolder stringByAppendingPathComponent:name]];
+        if (image) return image;
+    }
+    return nil;
+}
+
+// iOS 9 drew the call over a dark, blurred backdrop. The iOS 17 gray gradient
+// (or contact poster) is hidden and replaced with black, or with a blurred
+// custom image when one is provided.
+static void C9ApplyCallBackground(UIView *root) {
+    UIView *backdrop = objc_getAssociatedObject(root, kBackgroundKey);
+    if (!darkBackground) {
+        [backdrop removeFromSuperview];
+        return;
+    }
+    if (!backdrop) {
+        backdrop = [[UIView alloc] init];
+        backdrop.userInteractionEnabled = NO;
+        backdrop.backgroundColor = [UIColor blackColor];
+        UIImage *custom = C9CustomCallBackground();
+        if (custom) {
+            UIImageView *imageView = [[UIImageView alloc] initWithImage:custom];
+            imageView.contentMode = UIViewContentModeScaleAspectFill;
+            imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+            blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [backdrop addSubview:imageView];
+            [backdrop addSubview:blur];
+        }
+        objc_setAssociatedObject(root, kBackgroundKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGSize full = root.bounds.size;
+    for (UIView *subview in root.subviews) {
+        if (subview == backdrop) continue;
+        BOOL fullScreen = subview.bounds.size.width >= full.width * 0.95 && subview.bounds.size.height >= full.height * 0.95;
+        if (fullScreen && !C9ContainsContent(subview, 0)) subview.alpha = 0.0;
+    }
+    backdrop.frame = root.bounds;
+    for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
+    if (backdrop.superview != root) [root insertSubview:backdrop atIndex:0];
+}
+
 #pragma mark - Styling
 
 static void C9StyleCallScreen(UIView *root) {
@@ -141,6 +199,7 @@ static void C9StyleCallScreen(UIView *root) {
     C9CollectCallButtons(root, 0, buttons);
     UIControl *end = buttons[@(C9CallRoleEnd)];
     if (buttons.count < 3 || !end) return; // not the in-call screen
+    C9ApplyCallBackground(root);
 
     [UIView performWithoutAnimation:^{
         CGFloat diameter = end.bounds.size.width;

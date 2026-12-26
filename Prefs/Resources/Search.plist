@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Moves the Spotlight search field to the top of the screen, like iOS 9. Needs a respring.</string>
+			<string>Moves the Spotlight search field to the top of the screen, like iOS 9. Experimental and off by default. Needs a respring.</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
@@ -16,7 +16,7 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>default</key>
-			<true/>
+			<false/>
 			<key>defaults</key>
 			<string>com.classic9.prefs</string>
 			<key>key</key>

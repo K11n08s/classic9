@@ -71,6 +71,12 @@
 @interface SBUIPasscodeLockNumberPad : UIView
 @end
 
+@interface SBPasscodeNumberPadButton : UIControl
+@end
+
+@interface TPNumberPadButton : UIControl
+@end
+
 #pragma mark - Notifications
 
 @interface NCNotificationShortLookView : UIView

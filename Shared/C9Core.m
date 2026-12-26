@@ -1,5 +1,6 @@
 #import "C9Core.h"
 #import <objc/runtime.h>
+#import <AudioToolbox/AudioServices.h>
 
 NSString *const C9PrefsDomain = @"com.classic9.prefs";
 NSString *const C9SettingsDidChangeNotification = @"C9SettingsDidChangeNotification";
@@ -147,6 +148,56 @@ void C9FindLockScreenClock(UIView *root, UIView **timeView, UIView **dateView) {
     if (dateView) *dateView = date;
 }
 
+#pragma mark - Screen dump
+
+// Ten seconds after "Export Screen Layout" is tapped, every process the tweak
+// runs in writes its visible view tree to /var/mobile/Documents. That gives
+// time to open the screen in question (lock screen, passcode, a call...).
+static const int64_t kScreenDumpDelay = 10;
+
+static void C9DumpScreenTree(UIView *view, NSInteger depth, NSMutableString *out) {
+    if (!view || depth > 30) return;
+    NSMutableString *line = [NSMutableString string];
+    for (NSInteger i = 0; i < depth; i++) [line appendString:@" "];
+    CGRect f = view.frame;
+    [line appendFormat:@"%@ (%.0f,%.0f,%.0f,%.0f)", NSStringFromClass([view class]), f.origin.x, f.origin.y, f.size.width, f.size.height];
+    if (view.hidden) [line appendString:@" hidden"];
+    if (view.alpha < 0.99) [line appendFormat:@" alpha=%.2f", view.alpha];
+    if (!CGAffineTransformIsIdentity(view.transform)) [line appendString:@" transformed"];
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *label = (UILabel *)view;
+        [line appendFormat:@" text=\"%@\" font=%@/%.1f", label.text ?: @"", label.font.fontName, label.font.pointSize];
+    }
+    UIViewController *controller = C9OwningController(view);
+    if (controller.view == view) [line appendFormat:@" <%@>", NSStringFromClass([controller class])];
+    [out appendFormat:@"%@\n", line];
+    if (view.hidden) return;
+    for (UIView *subview in view.subviews) C9DumpScreenTree(subview, depth + 1, out);
+}
+
+static void C9WriteScreenDump(void) {
+    NSString *process = [NSProcessInfo processInfo].processName;
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"classic9 screen dump\nprocess %@\niOS %@\n%@\n", process, UIDevice.currentDevice.systemVersion, [NSDate date]];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.hidden || window.alpha < 0.01) continue;
+            [out appendFormat:@"\n=== %@ level=%.0f ===\n", NSStringFromClass([window class]), window.windowLevel];
+            C9DumpScreenTree(window, 0, out);
+        }
+    }
+    NSString *path = [NSString stringWithFormat:@"/var/mobile/Documents/classic9-screen-%@.txt", process];
+    [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (C9IsSpringBoard()) AudioServicesPlaySystemSound(1520);
+}
+
+static void C9ScreenDumpCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kScreenDumpDelay * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        C9WriteScreenDump();
+    });
+}
+
 #pragma mark - Process-wide observers
 
 static void C9SettingsChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
@@ -170,6 +221,7 @@ static void C9RespringCallback(CFNotificationCenterRef center, void *observer, C
 __attribute__((constructor)) static void C9CoreInit(void) {
     CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
     CFNotificationCenterAddObserver(darwin, NULL, C9SettingsChangedCallback, CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, CFNotificationSuspensionBehaviorCoalesce);
+    CFNotificationCenterAddObserver(darwin, NULL, C9ScreenDumpCallback, CFSTR(C9_NOTIFY_SCREEN_DUMP), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     if (!C9IsSpringBoard()) return;
     CFNotificationCenterAddObserver(darwin, NULL, C9RespringCallback, CFSTR(C9_NOTIFY_RESPRING), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
