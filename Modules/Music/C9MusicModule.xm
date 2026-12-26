@@ -119,7 +119,11 @@ static void C9MusicRefresh(void) {
 
     C9UpdateProgress();
     if (isPlaying && !progressTimer) {
-        progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) { C9UpdateProgress(); }];
+        progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+            C9UpdateProgress();
+            UIView *window = mainPage.window;
+            if (window) C9UpdateStockPlayer(window);
+        }];
     } else if (!isPlaying) {
         [progressTimer invalidate];
         progressTimer = nil;
@@ -137,7 +141,7 @@ static BOOL C9IsStockPlayerClass(NSString *name) {
 
 // Outermost stock media views under `view`.
 static void C9CollectStockPlayers(UIView *view, NSInteger depth, NSMutableArray<UIView *> *found) {
-    if (!view || depth > 18 || view == player) return;
+    if (!view || depth > 34 || view == player) return;
     if (C9IsStockPlayerClass(NSStringFromClass([view class]))) {
         [found addObject:view];
         return;
@@ -212,6 +216,21 @@ static void C9FetchNowPlaying(void) {
         backdrop.frame = self.bounds;
         [self bringSubviewToFront:player];
     }
+}
+%end
+
+// The stock player sits in the adjunct stack inside the notification list and
+// can be (re)built at any time, so check again whenever that list lays out.
+%hook NCNotificationListView
+- (void)layoutSubviews {
+    %orig;
+    if (!C9PlayerShouldShow()) return;
+    static CFAbsoluteTime lastCheck = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastCheck < 0.3) return;
+    lastCheck = now;
+    UIView *page = mainPage;
+    if (page.window) C9UpdateStockPlayer(page.window);
 }
 %end
 

@@ -90,7 +90,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Blur shows the wallpaper or app behind the call through a dark blur, like iOS 9. To blur a picture of your choice, put it at /var/mobile/Library/classic9/call-background.jpg.</string>
+			<string>iOS 9 showed your wallpaper, blurred, behind a call. The call screen cannot see the wallpaper, so pick the same picture here (for example your wallpaper from Photos). Without a picture, Blur shows a dark blur.</string>
 			<key>label</key>
 			<string>Background</string>
 		</dict>
@@ -117,6 +117,22 @@
 				<integer>1</integer>
 				<integer>2</integer>
 			</array>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>chooseCallBackground:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Choose Background Picture</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>removeCallBackground:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Remove Picture</string>
 		</dict>
 		<dict>
 			<key>cell</key>

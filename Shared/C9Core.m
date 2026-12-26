@@ -40,6 +40,11 @@ NSString *C9SettingString(NSString *key, NSString *fallback) {
     return fallback;
 }
 
+NSData *C9SettingData(NSString *key) {
+    id value = C9Settings()[key];
+    return [value isKindOfClass:[NSData class]] ? value : nil;
+}
+
 void C9ReloadSettings(void) {
     settingsCache = nil;
     C9Settings();
@@ -128,22 +133,29 @@ BOOL C9IsUILocked(void) {
 
 #pragma mark - Lock screen clock
 
-static void C9CollectClockCandidates(UIView *view, NSInteger depth, UIView **timeView, UIView **dateView) {
-    if (!view || depth > 12 || (*timeView && *dateView)) return;
+// iOS 16-17: CSProminentDisplayView > ... > UIView holding CSProminentTimeView
+// and CSProminentSubtitleDateView side by side. SBFLockScreenDateView is the
+// outer container of both and must not be taken for the date line.
+static void C9CollectClockCandidates(UIView *view, NSInteger depth, NSMutableArray<UIView *> *times, NSMutableArray<UIView *> *dates) {
+    if (!view || depth > 30) return;
     NSString *name = NSStringFromClass([view class]);
-    BOOL clockish = [name hasPrefix:@"CS"] || [name hasPrefix:@"SBF"] || [name hasPrefix:@"SBUI"];
-    if (clockish) {
-        if (!*timeView && [name containsString:@"Time"] && ![name containsString:@"Timer"]) *timeView = view;
-        else if (!*dateView && ([name containsString:@"Date"] || [name containsString:@"Subtitle"])) *dateView = view;
+    if ([name hasPrefix:@"CS"] || [name hasPrefix:@"SBF"] || [name hasPrefix:@"SBUI"]) {
+        if ([name containsString:@"TimeView"] && ![name containsString:@"Timer"]) [times addObject:view];
+        else if ([name containsString:@"SubtitleDate"] || [name containsString:@"DateView"] || [name containsString:@"Subtitle"]) [dates addObject:view];
     }
-    for (UIView *subview in view.subviews) C9CollectClockCandidates(subview, depth + 1, timeView, dateView);
+    for (UIView *subview in view.subviews) C9CollectClockCandidates(subview, depth + 1, times, dates);
 }
 
 void C9FindLockScreenClock(UIView *root, UIView **timeView, UIView **dateView) {
-    UIView *time = nil, *date = nil;
-    C9CollectClockCandidates(root, 0, &time, &date);
-    // The date line must not be inside the time view, and vice versa.
-    if (time && date && ([date isDescendantOfView:time] || [time isDescendantOfView:date])) date = nil;
+    NSMutableArray<UIView *> *times = [NSMutableArray array], *dates = [NSMutableArray array];
+    C9CollectClockCandidates(root, 0, times, dates);
+    UIView *time = times.firstObject;
+    UIView *date = nil;
+    for (UIView *candidate in dates) {
+        if (time && ([time isDescendantOfView:candidate] || [candidate isDescendantOfView:time])) continue;
+        // Prefer the date that shares a parent with the time view.
+        if (!date || (time && candidate.superview == time.superview)) date = candidate;
+    }
     if (timeView) *timeView = time;
     if (dateView) *dateView = date;
 }

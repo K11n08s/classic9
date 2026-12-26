@@ -33,6 +33,7 @@ extern NSString *const C9NotificationVisibilityDidChangeNotification;
 BOOL C9SettingBool(NSString *key, BOOL fallback);
 double C9SettingDouble(NSString *key, double fallback);
 NSString *C9SettingString(NSString *key, NSString *fallback);
+NSData *C9SettingData(NSString *key);
 // Re-reads settings from disk and posts C9SettingsDidChangeNotification.
 void C9ReloadSettings(void);
 // The master switch on the root settings page.

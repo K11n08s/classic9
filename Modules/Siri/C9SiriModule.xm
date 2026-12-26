@@ -1,7 +1,7 @@
 // Siri module: full-screen iOS 9 style Siri.
 // iOS 17 shows Siri as a small glowing orb over whatever is on screen. iOS 9
-// covered the whole screen with a dark blur, greeted you with a line of thin
-// text and drew a white wave at the bottom. Siri's own window lives in
+// covered the whole screen with a dark blur, greeted you with centered thin
+// text and drew a colorful wave at the bottom. Siri's own window lives in
 // SpringBoard; this module puts that backdrop underneath its content.
 
 #import "C9Core.h"
@@ -20,30 +20,43 @@ static void C9SiriReadSettings(void) {
 
 #pragma mark - Wave
 
-// Three soft sine waves that drift, like the iOS 9 Siri waveform at rest.
+// The iOS 9 Siri waveform: overlapping pink, cyan and blue waves that blend
+// into white where they meet, over a thin white line.
 @interface C9SiriWaveView : UIView
 @end
 
 @implementation C9SiriWaveView {
     CADisplayLink *_link;
-    NSArray<CAShapeLayer *> *_lines;
+    NSArray<CAShapeLayer *> *_waves;
+    CAShapeLayer *_line;
     CGFloat _phase;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.userInteractionEnabled = NO;
-        NSMutableArray *lines = [NSMutableArray array];
-        NSArray *alphas = @[@0.9, @0.45, @0.25];
-        for (NSNumber *alpha in alphas) {
-            CAShapeLayer *line = [CAShapeLayer layer];
-            line.strokeColor = [UIColor colorWithWhite:1.0 alpha:alpha.doubleValue].CGColor;
-            line.fillColor = [UIColor clearColor].CGColor;
-            line.lineWidth = lines.count == 0 ? 2.0 : 1.0;
-            [self.layer addSublayer:line];
-            [lines addObject:line];
+        NSArray<UIColor *> *colors = @[[UIColor colorWithRed:1.00 green:0.18 blue:0.47 alpha:0.75],
+                                       [UIColor colorWithRed:0.20 green:0.85 blue:0.95 alpha:0.75],
+                                       [UIColor colorWithRed:0.25 green:0.45 blue:1.00 alpha:0.75]];
+        NSMutableArray *waves = [NSMutableArray array];
+        for (UIColor *color in colors) {
+            CAShapeLayer *wave = [CAShapeLayer layer];
+            wave.fillColor = color.CGColor;
+            wave.strokeColor = [UIColor clearColor].CGColor;
+            wave.compositingFilter = @"screenBlendMode";
+            wave.shadowColor = color.CGColor;
+            wave.shadowOpacity = 0.9;
+            wave.shadowRadius = 6.0;
+            wave.shadowOffset = CGSizeZero;
+            [self.layer addSublayer:wave];
+            [waves addObject:wave];
         }
-        _lines = lines;
+        _waves = waves;
+        _line = [CAShapeLayer layer];
+        _line.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.85].CGColor;
+        _line.fillColor = [UIColor clearColor].CGColor;
+        _line.lineWidth = 1.0;
+        [self.layer addSublayer:_line];
     }
     return self;
 }
@@ -54,31 +67,52 @@ static void C9SiriReadSettings(void) {
     _link = nil;
     if (self.window) {
         _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(step)];
-        _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
         [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     }
 }
 
+// A lens shaped blob centered at `center` (0..1) that bulges above and below the line.
+static UIBezierPath *C9WaveBlob(CGFloat width, CGFloat mid, CGFloat center, CGFloat spread, CGFloat height, CGFloat phase) {
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    NSInteger steps = 60;
+    CGFloat start = MAX(0.0, center - spread), finish = MIN(1.0, center + spread);
+    for (NSInteger pass = 0; pass < 2; pass++) {
+        CGFloat sign = pass == 0 ? -1.0 : 1.0;
+        for (NSInteger i = 0; i <= steps; i++) {
+            CGFloat t = pass == 0 ? (CGFloat)i / steps : 1.0 - (CGFloat)i / steps;
+            CGFloat x = start + (finish - start) * t;
+            CGFloat local = (x - center) / spread;
+            CGFloat envelope = pow(cos(local * M_PI_2), 2.0);
+            CGFloat ripple = 0.75 + 0.25 * sin(local * 6.0 + phase);
+            CGPoint point = CGPointMake(x * width, mid + sign * height * envelope * ripple);
+            if (pass == 0 && i == 0) [path moveToPoint:point];
+            else [path addLineToPoint:point];
+        }
+    }
+    [path closePath];
+    return path;
+}
+
 - (void)step {
     if (self.hidden || self.window.hidden) return;
-    _phase += 0.12;
+    _phase += 0.08;
     CGFloat width = self.bounds.size.width, mid = self.bounds.size.height / 2.0;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [_lines enumerateObjectsUsingBlock:^(CAShapeLayer *line, NSUInteger index, BOOL *stop) {
-        CGFloat amplitude = mid * (0.55 - 0.15 * index) * (0.75 + 0.25 * sin(self->_phase * 0.7 + index));
-        UIBezierPath *path = [UIBezierPath bezierPath];
-        for (CGFloat x = 0; x <= width; x += 3.0) {
-            CGFloat progress = x / width;
-            // Fade the wave out towards both edges.
-            CGFloat envelope = sin(progress * M_PI);
-            CGFloat y = mid + amplitude * envelope * sin(progress * 2.0 * M_PI * 1.5 + self->_phase + index * 0.9);
-            if (x == 0) [path moveToPoint:CGPointMake(x, y)];
-            else [path addLineToPoint:CGPointMake(x, y)];
-        }
-        line.frame = self.bounds;
-        line.path = path.CGPath;
+    [_waves enumerateObjectsUsingBlock:^(CAShapeLayer *wave, NSUInteger index, BOOL *stop) {
+        CGFloat p = self->_phase * (0.6 + 0.25 * index) + index * 2.1;
+        CGFloat center = 0.5 + 0.22 * sin(p * 0.45);
+        CGFloat spread = 0.16 + 0.05 * sin(p * 0.8);
+        CGFloat height = mid * (0.55 + 0.35 * fabs(sin(p)));
+        wave.frame = self.bounds;
+        wave.path = C9WaveBlob(width, mid, center, spread, height, p).CGPath;
     }];
+    UIBezierPath *line = [UIBezierPath bezierPath];
+    [line moveToPoint:CGPointMake(0, mid)];
+    [line addLineToPoint:CGPointMake(width, mid)];
+    _line.frame = self.bounds;
+    _line.path = line.CGPath;
     [CATransaction commit];
 }
 
@@ -116,6 +150,7 @@ static UIView *C9SiriBackdrop(UIWindow *window) {
     prompt.numberOfLines = 0;
     prompt.textColor = [UIColor whiteColor];
     prompt.font = [UIFont systemFontOfSize:30 weight:UIFontWeightLight];
+    prompt.textAlignment = NSTextAlignmentCenter;
     [backdrop addSubview:prompt];
 
     C9SiriWaveView *wave = [[C9SiriWaveView alloc] init];
@@ -135,13 +170,14 @@ static void C9LayoutSiriBackdrop(UIWindow *window, BOOL justShown) {
     UILabel *prompt = [backdrop viewWithTag:1];
     prompt.hidden = !showPrompt;
     prompt.text = promptText;
-    CGFloat side = 28.0;
+    // Centered near the top and wrapped onto two lines, as on iOS 9.
+    CGFloat side = 64.0;
     CGSize size = [prompt sizeThatFits:CGSizeMake(bounds.size.width - side * 2.0, CGFLOAT_MAX)];
-    prompt.frame = CGRectMake(side, safe.top + 56.0, bounds.size.width - side * 2.0, size.height);
+    prompt.frame = CGRectMake(side, safe.top + 30.0, bounds.size.width - side * 2.0, size.height);
 
     UIView *wave = [backdrop viewWithTag:2];
     wave.hidden = !showWave;
-    wave.frame = CGRectMake(0, bounds.size.height - safe.bottom - 150.0, bounds.size.width, 90.0);
+    wave.frame = CGRectMake(0, bounds.size.height - safe.bottom - 130.0, bounds.size.width, 70.0);
 
     if (backdrop.superview != window) [window insertSubview:backdrop atIndex:0];
     else if (window.subviews.firstObject != backdrop) [window sendSubviewToBack:backdrop];

@@ -23,6 +23,10 @@ static void C9VolumeReadSettings(void) {
 @interface AVSystemController : NSObject
 + (instancetype)sharedAVSystemController;
 - (BOOL)setAttribute:(id)value forKey:(NSString *)key error:(NSError **)error;
+- (BOOL)getActiveCategoryVolume:(float *)volume andName:(NSString **)name;
+@end
+
+@interface SBVolumeControl : NSObject
 @end
 
 #pragma mark - HUD
@@ -120,7 +124,7 @@ static void C9ShowHUD(float volume, BOOL ringer) {
         UIWindowScene *scene = C9MainScene();
         if (!scene) return;
         hudWindow = [[UIWindow alloc] initWithWindowScene:scene];
-        hudWindow.windowLevel = UIWindowLevelStatusBar + 1000.0;
+        hudWindow.windowLevel = 10000.0;
         hudWindow.userInteractionEnabled = NO;
         hudWindow.backgroundColor = [UIColor clearColor];
         hudWindow.rootViewController = [[UIViewController alloc] init];
@@ -145,14 +149,36 @@ static void C9ShowHUD(float volume, BOOL ringer) {
     });
 }
 
+// Reads the volume of whatever the buttons control right now and shows it.
+static void C9ShowCurrentVolume(void) {
+    AVSystemController *controller = [NSClassFromString(@"AVSystemController") respondsToSelector:@selector(sharedAVSystemController)]
+        ? [NSClassFromString(@"AVSystemController") sharedAVSystemController] : nil;
+    float volume = 0.0;
+    NSString *category = nil;
+    if (![controller respondsToSelector:@selector(getActiveCategoryVolume:andName:)] ||
+        ![controller getActiveCategoryVolume:&volume andName:&category]) return;
+    BOOL ringer = [category isEqualToString:@"Ringtone"];
+    C9ShowHUD(volume, ringer);
+}
+
+// The same change can arrive from several sources within a few milliseconds.
+static CFAbsoluteTime lastShown = 0;
+
+static void C9VolumeDidChange(void) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastShown < 0.03) return;
+    lastShown = now;
+    // Let the new value settle before reading it.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        C9ShowCurrentVolume();
+    });
+}
+
 static void C9VolumeChanged(NSNotification *note) {
     NSDictionary *info = note.userInfo;
     NSString *reason = info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
     if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
-    float volume = [info[@"AVSystemController_AudioVolumeNotificationParameter"] floatValue];
-    NSString *category = info[@"AVSystemController_AudioCategoryNotificationParameter"];
-    BOOL ringer = [category isEqualToString:@"Ringtone"];
-    dispatch_async(dispatch_get_main_queue(), ^{ C9ShowHUD(volume, ringer); });
+    dispatch_async(dispatch_get_main_queue(), ^{ C9VolumeDidChange(); });
 }
 
 #pragma mark - Stock HUD
@@ -160,9 +186,27 @@ static void C9VolumeChanged(NSNotification *note) {
 static void C9HideStockHUD(UIViewController *controller) {
     controller.view.alpha = 0.0;
     controller.view.hidden = YES;
+    // The stock HUD only lays out when the volume buttons are used.
+    C9VolumeDidChange();
 }
 
 %group C9Volume
+
+// SpringBoard's own volume handling; called for every button press.
+%hook SBVolumeControl
+- (void)increaseVolume {
+    %orig;
+    C9VolumeDidChange();
+}
+- (void)decreaseVolume {
+    %orig;
+    C9VolumeDidChange();
+}
+- (void)_effectiveVolumeChanged:(NSNotification *)note {
+    %orig;
+    C9VolumeDidChange();
+}
+%end
 
 %hook SBElasticVolumeViewController
 - (void)viewWillLayoutSubviews {

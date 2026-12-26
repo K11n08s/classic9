@@ -30,6 +30,8 @@ typedef NS_ENUM(NSInteger, C9CallRole) {
 static BOOL classicButtons;
 static BOOL classicLayout;
 static BOOL nameFirst;
+static const CGFloat kCallRingLine = 1.2;
+
 // 0 = keep the system background, 1 = iOS 9 blur, 2 = black.
 static NSInteger backgroundMode;
 static BOOL contactsButtonEnabled;
@@ -163,6 +165,11 @@ static BOOL C9ContainsContent(UIView *view, NSInteger depth) {
 }
 
 static UIImage *C9CustomCallBackground(void) {
+    // A picture chosen in Settings is stored in the preferences, which this
+    // process can always read.
+    NSData *stored = C9SettingData(@"callBackgroundImage");
+    UIImage *storedImage = stored ? [UIImage imageWithData:stored] : nil;
+    if (storedImage) return storedImage;
     for (NSString *name in @[@"call-background.jpg", @"call-background.jpeg", @"call-background.png"]) {
         UIImage *image = [UIImage imageWithContentsOfFile:[kCustomBackgroundFolder stringByAppendingPathComponent:name]];
         if (image) return image;
@@ -189,10 +196,12 @@ static void C9ApplyCallBackground(UIView *root) {
         [hidden removeAllObjects];
         return;
     }
-    if (!backdrop || backdrop.tag != backgroundMode) {
+    NSData *picture = C9SettingData(@"callBackgroundImage");
+    NSInteger signature = backgroundMode * 1000003 + (NSInteger)picture.length;
+    if (!backdrop || backdrop.tag != signature) {
         [backdrop removeFromSuperview];
         backdrop = [[UIView alloc] init];
-        backdrop.tag = backgroundMode;
+        backdrop.tag = signature;
         backdrop.userInteractionEnabled = NO;
         if (backgroundMode == 2) {
             backdrop.backgroundColor = [UIColor blackColor];
@@ -275,8 +284,8 @@ static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
 
     button = [UIButton buttonWithType:UIButtonTypeCustom];
     button.frame = CGRectMake(0, 0, diameter, diameter + 30.0);
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:diameter * 0.36 weight:UIImageSymbolWeightRegular];
-    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"person.crop.circle" withConfiguration:config]];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightLight];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"person.fill" withConfiguration:config]];
     icon.tintColor = [UIColor whiteColor];
     icon.center = CGPointMake(diameter / 2.0, diameter / 2.0);
     icon.userInteractionEnabled = NO;
@@ -293,11 +302,63 @@ static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
     C9ContactsTarget *target = [[C9ContactsTarget alloc] init];
     objc_setAssociatedObject(button, &kContactsButtonKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [button addTarget:target action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
-    C9ApplyRingStyle(button, diameter);
+    C9ApplyRingStyleWithLine(button, diameter, kCallRingLine, [UIColor colorWithWhite:1.0 alpha:0.55]);
     C9AddTouchHighlight(button);
 
     objc_setAssociatedObject(root, kContactsButtonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return button;
+}
+
+#pragma mark - Name and status
+
+// Moves a label so its text starts at `left` and its top sits at `top`
+// (root coordinates), whatever alignment the label itself uses.
+static CGAffineTransform C9LeftAlignedTransform(UILabel *label, UIView *root, CGFloat left, CGFloat top) {
+    CGRect frame = [label.superview convertRect:label.frame toView:root];
+    CGFloat textWidth = MIN([label sizeThatFits:CGSizeMake(CGFLOAT_MAX, frame.size.height)].width, frame.size.width);
+    CGFloat textLeft = frame.origin.x;
+    NSTextAlignment alignment = label.textAlignment;
+    if (alignment == NSTextAlignmentNatural) {
+        alignment = label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft ? NSTextAlignmentRight : NSTextAlignmentLeft;
+    }
+    if (alignment == NSTextAlignmentCenter) textLeft += (frame.size.width - textWidth) / 2.0;
+    else if (alignment == NSTextAlignmentRight) textLeft += frame.size.width - textWidth;
+    return CGAffineTransformMakeTranslation(left - textLeft, top - frame.origin.y);
+}
+
+#pragma mark - iOS 9 icons
+
+static NSString *C9ClassicSymbol(C9CallRole role, NSString *current) {
+    switch (role) {
+        case C9CallRoleMute: return @"mic.slash";
+        case C9CallRoleKeypad: return @"circle.grid.3x3.fill";
+        // Keep AirPods and other audio routes; only the plain speaker changes.
+        case C9CallRoleSpeaker: return [current containsString:@"speaker"] ? @"speaker.wave.3" : nil;
+        case C9CallRoleAdd: return @"plus";
+        case C9CallRoleFaceTime: return @"video.fill";
+        case C9CallRoleContacts: return @"person.fill";
+        default: return nil;
+    }
+}
+
+static UIImageView *C9SymbolImageView(UIView *view, NSInteger depth) {
+    if (!view || depth > 6) return nil;
+    if ([view isKindOfClass:[UIImageView class]] && C9SymbolName(((UIImageView *)view).image)) return (UIImageView *)view;
+    for (UIView *subview in view.subviews) {
+        UIImageView *found = C9SymbolImageView(subview, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
+    UIImageView *imageView = C9SymbolImageView(button, 0);
+    NSString *current = C9SymbolName(imageView.image);
+    NSString *symbol = C9ClassicSymbol(role, current ?: @"");
+    if (!imageView || !symbol || [current isEqualToString:symbol]) return;
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightLight];
+    UIImage *image = [UIImage systemImageNamed:symbol withConfiguration:config];
+    if (image) imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
 #pragma mark - Styling
@@ -314,13 +375,13 @@ static void C9StyleCallScreen(UIView *root) {
     C9ApplyCallBackground(root);
 
     [UIView performWithoutAnimation:^{
-        CGFloat diameter = end.bounds.size.width;
-
         if (classicButtons) {
             for (NSNumber *role in buttons) {
                 if (role.integerValue == C9CallRoleEnd) continue;
                 UIControl *button = buttons[role];
-                C9ApplyRingStyle(button, button.bounds.size.width);
+                C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
+                // A thin, translucent ring picks up the color of the background like iOS 9.
+                C9ApplyRingStyleWithLine(button, button.bounds.size.width, kCallRingLine, [UIColor colorWithWhite:1.0 alpha:0.55]);
                 C9SetRingFilled(button, button.isSelected, NO);
                 // Active buttons are white with a dark icon on iOS 9.
                 UIColor *tint = button.isSelected ? [UIColor blackColor] : [UIColor whiteColor];
@@ -329,9 +390,10 @@ static void C9StyleCallScreen(UIView *root) {
         }
 
         if (classicLayout) {
-            CGFloat column = width * 0.29;
-            CGFloat rowOne = height * 0.48;
-            CGFloat rowTwo = rowOne + diameter + 42.0;
+            // Positions measured from the iOS 9 call screen.
+            CGFloat column = width * 0.275;
+            CGFloat rowOne = height * 0.384;
+            CGFloat rowTwo = height * 0.564;
             NSArray<NSNumber *> *grid = @[@(C9CallRoleMute), @(C9CallRoleKeypad), @(C9CallRoleSpeaker),
                                           @(C9CallRoleAdd), @(C9CallRoleFaceTime), @(C9CallRoleContacts)];
             UIControl *sample = buttons[@(C9CallRoleMute)] ?: buttons[@(C9CallRoleKeypad)] ?: buttons[@(C9CallRoleSpeaker)];
@@ -355,7 +417,7 @@ static void C9StyleCallScreen(UIView *root) {
                 y += (button.bounds.size.height - button.bounds.size.width) / 2.0;
                 C9MoveCenter(button, CGPointMake(x, y), root, C9CaptionForButton(button));
             }
-            CGFloat endY = height - root.safeAreaInsets.bottom - 50.0 - diameter / 2.0;
+            CGFloat endY = height * 0.817;
             endY += (end.bounds.size.height - end.bounds.size.width) / 2.0;
             C9MoveCenter(end, CGPointMake(width / 2.0, endY), root, C9CaptionForButton(end));
         }
@@ -379,11 +441,14 @@ static void C9StyleCallScreen(UIView *root) {
             if (![name.font.fontName.lowercaseString containsString:@"thin"]) {
                 name.font = [UIFont systemFontOfSize:name.font.pointSize weight:UIFontWeightThin];
             }
+            // iOS 9: name at the top left in a thin font, status line right under it.
+            CGFloat left = 32.0;
+            CGFloat top = root.safeAreaInsets.top + 18.0;
+            name.transform = C9LeftAlignedTransform(name, root, left, top);
             if (!status) return;
-            CGRect statusFrame = [status.superview convertRect:status.frame toView:root];
-            CGFloat gap = MAX(2.0, CGRectGetMinY(nameFrame) - CGRectGetMaxY(statusFrame));
-            name.transform = CGAffineTransformMakeTranslation(0, CGRectGetMinY(statusFrame) - CGRectGetMinY(nameFrame));
-            status.transform = CGAffineTransformMakeTranslation(0, nameFrame.size.height + gap);
+            status.transform = CGAffineTransformIdentity;
+            CGFloat statusTop = top + nameFrame.size.height - 2.0;
+            status.transform = C9LeftAlignedTransform(status, root, left, statusTop);
         }
     }];
 }

@@ -25,6 +25,9 @@ static UIColor *sliderColor;
 
 static BOOL onLockScreen = YES;
 static BOOL unlockPending = NO;
+// Where the pager rests on the main page. On iOS 17 that is x = 0, with the
+// widgets page at negative offsets; it is recorded whenever no drag is active.
+static CGFloat restingOffsetX = 0.0;
 
 static __weak CSMainPageView *mainPage;
 static __weak CSScrollView *pager;
@@ -90,10 +93,10 @@ static void C9ShowMainPage(BOOL animated) {
 static void C9SlideUnlock(CSScrollView *scrollView) {
     if (unlockPending) return;
     unlockPending = YES;
-    // Toggling the pan gesture ends the current drag.
+    // Toggling the pan gesture ends the current drag; then snap back to the main page.
     scrollView.panGestureRecognizer.enabled = NO;
     scrollView.panGestureRecognizer.enabled = YES;
-    C9ShowMainPage(NO);
+    [scrollView setContentOffset:CGPointMake(restingOffsetX, scrollView.contentOffset.y) animated:NO];
     dispatch_async(dispatch_get_main_queue(), ^{
         C9RequestUnlock();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -131,16 +134,24 @@ static void C9HideView(UIView *view) {
 }
 - (void)setContentOffset:(CGPoint)offset {
     %orig;
-    if (!onLockScreen || unlockPending || !self.isDragging) return;
     CGFloat width = self.bounds.size.width;
-    // The main page is the second page and rests at x = width.
-    if (width > 0.0 && offset.x < width * (1.0 - kUnlockDistance) && C9IsUILocked()) C9SlideUnlock(self);
+    if (!self.isDragging && !self.isDecelerating && !unlockPending) {
+        // Only remember positions that sit exactly on a page.
+        if (width > 0.0 && fabs(fmod(offset.x, width)) < 1.0) restingOffsetX = offset.x;
+        return;
+    }
+    if (!onLockScreen || unlockPending || !self.isDragging || width <= 0.0) return;
+    // Unlock once the lock screen has been pulled right by a third of the screen.
+    // The camera page sits to the right of the main page; dragging back from it is not an unlock.
+    if (restingOffsetX > width * 0.5) return;
+    if (offset.x < restingOffsetX - width * kUnlockDistance && C9IsUILocked()) C9SlideUnlock(self);
 }
 - (void)_bs_didEndScrolling {
     %orig;
     // A fast flick can reach the widgets page before the drag check runs.
-    BOOL onWidgetsPage = self.currentPageIndex == 0 && [self pageRelativeScrollOffset] < 0.5;
-    if (onLockScreen && C9IsUILocked() && onWidgetsPage) C9SlideUnlock(self);
+    CGFloat width = self.bounds.size.width;
+    BOOL leftOfMain = width > 0.0 && self.contentOffset.x < restingOffsetX - width * 0.5;
+    if (onLockScreen && C9IsUILocked() && leftOfMain) C9SlideUnlock(self);
 }
 %end
 

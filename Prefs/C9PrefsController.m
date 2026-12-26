@@ -1,6 +1,7 @@
 #import "C9PrefsController.h"
 #import <rootless.h>
 #import <spawn.h>
+#import <PhotosUI/PhotosUI.h>
 
 static NSString *const kDomain = @"com.classic9.prefs";
 
@@ -84,6 +85,44 @@ static UIColor *C9Color(NSString *hex) {
 }
 
 #pragma mark Call
+
+// The call screen cannot read the wallpaper, so a picture is chosen here, shrunk
+// and stored in the preferences, which the call screen can read.
+- (void)chooseCallBackground:(PSSpecifier *)specifier {
+    PHPickerConfiguration *configuration = [[PHPickerConfiguration alloc] init];
+    configuration.filter = [PHPickerFilter imagesFilter];
+    configuration.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:configuration];
+    picker.delegate = (id<PHPickerViewControllerDelegate>)self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    if (![provider canLoadObjectOfClass:[UIImage class]]) return;
+    [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
+        UIImage *image = [(NSObject *)object isKindOfClass:[UIImage class]] ? (UIImage *)object : nil;
+        if (!image || image.size.width <= 0) return;
+        // A small picture is plenty: it is shown heavily blurred.
+        CGFloat width = 240.0;
+        CGSize size = CGSizeMake(width, round(image.size.height * width / image.size.width));
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+        UIImage *small = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+        NSData *data = UIImageJPEGRepresentation(small, 0.75);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (data) C9Save(@"callBackgroundImage", data);
+        });
+    }];
+}
+
+- (void)removeCallBackground:(PSSpecifier *)specifier {
+    CFPreferencesSetAppValue(CFSTR("callBackgroundImage"), NULL, (__bridge CFStringRef)kDomain);
+    CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
+    C9Post("com.classic9/prefsChanged");
+}
 
 - (void)armCallDump:(PSSpecifier *)specifier {
     C9Post("com.classic9/callDumpArm");

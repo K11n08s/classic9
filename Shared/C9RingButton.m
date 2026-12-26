@@ -4,6 +4,7 @@
 static const void *kRingLayerKey = &kRingLayerKey;
 static const void *kHighlightKey = &kHighlightKey;
 static const CGFloat kRingWidth = 1.5;
+static const void *kFillColorKey = &kFillColorKey;
 
 static CAShapeLayer *C9RingLayer(UIControl *button) {
     CAShapeLayer *ring = objc_getAssociatedObject(button, kRingLayerKey);
@@ -17,37 +18,65 @@ static CAShapeLayer *C9RingLayer(UIControl *button) {
     return ring;
 }
 
-// The filled circle is any plain view (not text or an icon) that is about as
-// wide as the ring. It is usually a material or a colored view.
-static void C9HideFill(UIView *view, CGFloat diameter, NSInteger depth) {
-    if (depth > 4) return;
+static BOOL C9HasText(UIView *view, NSInteger depth) {
+    if (!view || depth > 5) return NO;
+    if ([view isKindOfClass:[UILabel class]] || [view isKindOfClass:[UIImageView class]]) return YES;
+    for (UIView *subview in view.subviews) if (C9HasText(subview, depth + 1)) return YES;
+    return NO;
+}
+
+// Clears round, layer-drawn fills (not backing a view) inside `layer`.
+static void C9ClearLayerFills(CALayer *layer, CGFloat minSide, CAShapeLayer *keep) {
+    for (CALayer *sublayer in layer.sublayers) {
+        if (sublayer == keep || [sublayer.delegate isKindOfClass:[UIView class]]) continue;
+        CGSize size = sublayer.bounds.size;
+        if (size.width >= minSide && fabs(size.width - size.height) < 6.0) {
+            sublayer.backgroundColor = [UIColor clearColor].CGColor;
+            if ([sublayer isKindOfClass:[CAShapeLayer class]]) ((CAShapeLayer *)sublayer).fillColor = [UIColor clearColor].CGColor;
+        }
+    }
+}
+
+// The filled circle is any round plain view or layer that is at least half
+// as wide as the ring. Views that hold the digit or icon are kept, with their
+// own background cleared.
+static void C9HideFill(UIView *view, CGFloat diameter, NSInteger depth, CAShapeLayer *keep) {
+    if (depth > 5) return;
+    C9ClearLayerFills(view.layer, diameter * 0.5, keep);
     for (UIView *subview in view.subviews) {
         if ([subview isKindOfClass:[UILabel class]] || [subview isKindOfClass:[UIImageView class]]) continue;
         CGSize size = subview.bounds.size;
-        BOOL circleSized = fabs(size.width - diameter) < 6.0 && fabs(size.height - diameter) < 6.0;
-        if (circleSized && subview.subviews.count <= 2) {
-            BOOL hasContent = NO;
-            for (UIView *child in subview.subviews) {
-                if ([child isKindOfClass:[UILabel class]] || [child isKindOfClass:[UIImageView class]]) hasContent = YES;
-            }
-            if (!hasContent) {
-                subview.alpha = 0.0;
-                continue;
-            }
+        BOOL round = size.width >= diameter * 0.5 && fabs(size.width - size.height) < 6.0;
+        if (round && !C9HasText(subview, 0)) {
+            subview.alpha = 0.0;
+            continue;
         }
-        if (circleSized) subview.backgroundColor = [UIColor clearColor];
-        C9HideFill(subview, diameter, depth + 1);
+        if (round) {
+            subview.backgroundColor = [UIColor clearColor];
+            subview.layer.backgroundColor = [UIColor clearColor].CGColor;
+        }
+        C9HideFill(subview, diameter, depth + 1, keep);
     }
 }
 
 void C9ApplyRingStyle(UIControl *button, CGFloat diameter) {
-    if (!button || diameter < 20.0) return;
-    button.backgroundColor = [UIColor clearColor];
-    C9HideFill(button, diameter, 0);
+    C9ApplyRingStyleWithLine(button, diameter, kRingWidth, [UIColor whiteColor]);
+}
 
+void C9ApplyRingStyleWithLine(UIControl *button, CGFloat diameter, CGFloat lineWidth, UIColor *color) {
+    if (!button || diameter < 20.0) return;
     CAShapeLayer *ring = C9RingLayer(button);
-    CGFloat inset = kRingWidth / 2.0;
-    CGRect circle = CGRectMake((button.bounds.size.width - diameter) / 2.0 + inset, inset, diameter - kRingWidth, diameter - kRingWidth);
+    button.backgroundColor = [UIColor clearColor];
+    C9HideFill(button, diameter, 0, ring);
+
+    ring.lineWidth = lineWidth;
+    ring.strokeColor = color.CGColor;
+    objc_setAssociatedObject(button, kFillColorKey, color, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CGFloat inset = lineWidth / 2.0;
+    CGSize size = button.bounds.size;
+    BOOL square = size.height < size.width * 1.2;
+    CGFloat top = square ? (size.height - diameter) / 2.0 : 0.0;
+    CGRect circle = CGRectMake((size.width - diameter) / 2.0 + inset, top + inset, diameter - lineWidth, diameter - lineWidth);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     ring.frame = button.bounds;
@@ -59,7 +88,8 @@ void C9ApplyRingStyle(UIControl *button, CGFloat diameter) {
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated) {
     CAShapeLayer *ring = objc_getAssociatedObject(button, kRingLayerKey);
     if (!ring) return;
-    UIColor *fill = filled ? [UIColor colorWithWhite:1.0 alpha:0.9] : [UIColor clearColor];
+    UIColor *base = objc_getAssociatedObject(button, kFillColorKey) ?: [UIColor whiteColor];
+    UIColor *fill = filled ? [base colorWithAlphaComponent:0.9] : [UIColor clearColor];
     [CATransaction begin];
     [CATransaction setDisableActions:!animated];
     [CATransaction setAnimationDuration:animated ? 0.15 : 0.0];

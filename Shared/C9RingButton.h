@@ -13,6 +13,10 @@ extern "C" {
 // Call it from layout code; repeated calls only update the existing ring.
 void C9ApplyRingStyle(UIControl *button, CGFloat diameter);
 
+// Same, with a custom line width and ring color. Square buttons get the ring
+// centered; taller buttons (circle with a caption under it) get it at the top.
+void C9ApplyRingStyleWithLine(UIControl *button, CGFloat diameter, CGFloat lineWidth, UIColor *color);
+
 // Fills the ring (YES) or leaves only the outline (NO).
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated);
 
