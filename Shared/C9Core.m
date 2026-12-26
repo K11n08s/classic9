@@ -1,0 +1,168 @@
+#import "C9Core.h"
+#import <objc/runtime.h>
+
+NSString *const C9PrefsDomain = @"com.classic9.prefs";
+NSString *const C9SettingsDidChangeNotification = @"C9SettingsDidChangeNotification";
+NSString *const C9NotificationVisibilityDidChangeNotification = @"C9NotificationVisibilityDidChangeNotification";
+
+#pragma mark - Settings
+
+static NSDictionary *settingsCache;
+
+static NSDictionary *C9Settings(void) {
+    if (!settingsCache) {
+        CFStringRef domain = (__bridge CFStringRef)C9PrefsDomain;
+        CFPreferencesAppSynchronize(domain);
+        NSArray *keys = CFBridgingRelease(CFPreferencesCopyKeyList(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+        NSDictionary *values = keys.count
+            ? CFBridgingRelease(CFPreferencesCopyMultiple((__bridge CFArrayRef)keys, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
+            : nil;
+        settingsCache = values ?: @{};
+    }
+    return settingsCache;
+}
+
+BOOL C9SettingBool(NSString *key, BOOL fallback) {
+    id value = C9Settings()[key];
+    return [value respondsToSelector:@selector(boolValue)] ? [value boolValue] : fallback;
+}
+
+double C9SettingDouble(NSString *key, double fallback) {
+    id value = C9Settings()[key];
+    return [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : fallback;
+}
+
+NSString *C9SettingString(NSString *key, NSString *fallback) {
+    id value = C9Settings()[key];
+    if ([value isKindOfClass:[NSString class]]) return value;
+    if ([value respondsToSelector:@selector(stringValue)]) return [value stringValue];
+    return fallback;
+}
+
+void C9ReloadSettings(void) {
+    settingsCache = nil;
+    C9Settings();
+    [[NSNotificationCenter defaultCenter] postNotificationName:C9SettingsDidChangeNotification object:nil];
+}
+
+BOOL C9TweakEnabled(void) {
+    return C9SettingBool(@"enabled", YES);
+}
+
+#pragma mark - Process
+
+BOOL C9IsSpringBoard(void) {
+    static BOOL value;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ value = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]; });
+    return value;
+}
+
+BOOL C9IsSpotlight(void) {
+    static BOOL value;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ value = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.Spotlight"]; });
+    return value;
+}
+
+#pragma mark - Helpers
+
+UIColor *C9ColorFromHex(NSString *hex, UIColor *fallback) {
+    NSString *digits = [[hex ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]
+                        stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    unsigned int rgb = 0;
+    if (digits.length != 6 || ![[NSScanner scannerWithString:digits] scanHexInt:&rgb]) return fallback;
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:1.0];
+}
+
+id C9ObjectIvar(id object, const char *name) {
+    if (!object) return nil;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    return ivar ? object_getIvar(object, ivar) : nil;
+}
+
+BOOL C9UIntegerIvar(id object, const char *name, NSUInteger *outValue) {
+    if (!object || !outValue) return NO;
+    Ivar ivar = class_getInstanceVariable(object_getClass(object), name);
+    if (!ivar) return NO;
+    *outValue = *(NSUInteger *)((uint8_t *)(__bridge void *)object + ivar_getOffset(ivar));
+    return YES;
+}
+
+UIViewController *C9OwningController(UIView *view) {
+    return [view respondsToSelector:@selector(_viewControllerForAncestor)] ? [view _viewControllerForAncestor] : nil;
+}
+
+BOOL C9ViewIsOnScreen(UIView *view) {
+    UIWindow *window = view.window;
+    if (!window) return NO;
+    CGRect visible = [view convertRect:view.bounds toView:nil];
+    CGFloat opacity = 1.0;
+    for (UIView *current = view; current && current != window; current = current.superview) {
+        if (current.hidden) return NO;
+        opacity *= current.alpha;
+        if (current != view && (current.clipsToBounds || current.layer.masksToBounds || current.layer.mask)) {
+            visible = CGRectIntersection(visible, [current convertRect:current.bounds toView:nil]);
+        }
+    }
+    visible = CGRectIntersection(visible, window.bounds);
+    return opacity > 0.05 && !CGRectIsNull(visible) && visible.size.width > 8.0 && visible.size.height > 8.0;
+}
+
+BOOL C9IsUILocked(void) {
+    Class managerClass = NSClassFromString(@"SBLockScreenManager");
+    SBLockScreenManager *manager = [managerClass respondsToSelector:@selector(sharedInstance)] ? [managerClass sharedInstance] : nil;
+    return [manager respondsToSelector:@selector(isUILocked)] ? [manager isUILocked] : NO;
+}
+
+#pragma mark - Lock screen clock
+
+static void C9CollectClockCandidates(UIView *view, NSInteger depth, UIView **timeView, UIView **dateView) {
+    if (!view || depth > 12 || (*timeView && *dateView)) return;
+    NSString *name = NSStringFromClass([view class]);
+    BOOL clockish = [name hasPrefix:@"CS"] || [name hasPrefix:@"SBF"] || [name hasPrefix:@"SBUI"];
+    if (clockish) {
+        if (!*timeView && [name containsString:@"Time"] && ![name containsString:@"Timer"]) *timeView = view;
+        else if (!*dateView && ([name containsString:@"Date"] || [name containsString:@"Subtitle"])) *dateView = view;
+    }
+    for (UIView *subview in view.subviews) C9CollectClockCandidates(subview, depth + 1, timeView, dateView);
+}
+
+void C9FindLockScreenClock(UIView *root, UIView **timeView, UIView **dateView) {
+    UIView *time = nil, *date = nil;
+    C9CollectClockCandidates(root, 0, &time, &date);
+    // The date line must not be inside the time view, and vice versa.
+    if (time && date && ([date isDescendantOfView:time] || [time isDescendantOfView:date])) date = nil;
+    if (timeView) *timeView = time;
+    if (dateView) *dateView = date;
+}
+
+#pragma mark - Process-wide observers
+
+static void C9SettingsChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{ C9ReloadSettings(); });
+}
+
+static void C9RespringCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SpringBoard *springBoard = (SpringBoard *)[UIApplication sharedApplication];
+        if ([springBoard respondsToSelector:@selector(_relaunchSpringBoardNow)]) {
+            [springBoard _relaunchSpringBoardNow];
+        } else {
+            exit(0);
+        }
+    });
+}
+
+// Runs once per tweak image and process. Settings reload everywhere; respring
+// is only handled in SpringBoard. With several single-module packages each
+// image registers, which is harmless.
+__attribute__((constructor)) static void C9CoreInit(void) {
+    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+    CFNotificationCenterAddObserver(darwin, NULL, C9SettingsChangedCallback, CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, CFNotificationSuspensionBehaviorCoalesce);
+    if (!C9IsSpringBoard()) return;
+    CFNotificationCenterAddObserver(darwin, NULL, C9RespringCallback, CFSTR(C9_NOTIFY_RESPRING), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}

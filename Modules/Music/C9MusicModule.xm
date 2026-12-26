@@ -1,0 +1,216 @@
+// Music module: iOS 9 style player on the lock screen.
+// Track info and commands come straight from MediaRemote; the player is drawn
+// by C9MusicPlayerView. While music is loaded the stock player and the big
+// clock are hidden, like on iOS 9.
+
+#import "C9Core.h"
+#import "C9MusicPlayerView.h"
+
+extern "C" {
+    void MRMediaRemoteRegisterForNowPlayingNotifications(dispatch_queue_t queue);
+    void MRMediaRemoteGetNowPlayingInfo(dispatch_queue_t queue, void (^completion)(CFDictionaryRef info));
+    void MRMediaRemoteGetNowPlayingApplicationIsPlaying(dispatch_queue_t queue, void (^completion)(Boolean playing));
+    Boolean MRMediaRemoteSendCommand(int command, CFDictionaryRef options);
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoTitle;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoArtist;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoAlbum;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoArtworkData;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoDuration;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoElapsedTime;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoTimestamp;
+    extern CFStringRef kMRMediaRemoteNowPlayingInfoPlaybackRate;
+}
+
+// MediaRemote command values.
+static const int kMRTogglePlayPause = 2;
+static const int kMRNextTrack = 4;
+static const int kMRPreviousTrack = 5;
+
+static BOOL showArtwork;
+static BOOL showVolume;
+static BOOL hideClock;
+static BOOL blurBackground;
+
+static __weak CSMainPageView *mainPage;
+static C9MusicPlayerView *player;
+static UIVisualEffectView *backdrop;
+static NSTimer *progressTimer;
+
+static BOOL hasTrack = NO;
+static BOOL isPlaying = NO;
+static NSTimeInterval duration = 0;
+static NSTimeInterval elapsedAtTimestamp = 0;
+static NSDate *timestamp;
+static double playbackRate = 0;
+static NSData *artworkData;
+
+static void C9MusicReadSettings(void) {
+    showArtwork = C9SettingBool(@"musicShowArtwork", YES);
+    showVolume = C9SettingBool(@"musicShowVolume", YES);
+    hideClock = C9SettingBool(@"musicHideClock", YES);
+    blurBackground = C9SettingBool(@"musicBlur", YES);
+}
+
+#pragma mark - Presentation
+
+static BOOL C9PlayerShouldShow(void) {
+    return hasTrack && C9IsUILocked();
+}
+
+static void C9SetClockHidden(BOOL hidden) {
+    CSMainPageView *page = mainPage;
+    if (!page.window) return;
+    UIView *time = nil, *date = nil;
+    C9FindLockScreenClock(page.window, &time, &date);
+    CGFloat alpha = hidden ? 0.0 : 1.0;
+    time.alpha = alpha;
+    date.alpha = alpha;
+}
+
+static void C9UpdateProgress(void) {
+    NSTimeInterval elapsed = elapsedAtTimestamp;
+    if (timestamp && playbackRate > 0) elapsed += [[NSDate date] timeIntervalSinceDate:timestamp] * playbackRate;
+    [player setElapsed:elapsed duration:duration];
+}
+
+static void C9MusicRefresh(void) {
+    CSMainPageView *page = mainPage;
+    if (!page) return;
+
+    if (!player) {
+        player = [[C9MusicPlayerView alloc] initWithFrame:page.bounds];
+        player.commandHandler = ^(C9MusicCommand command) {
+            int value = command == C9MusicCommandNextTrack ? kMRNextTrack
+                      : command == C9MusicCommandPreviousTrack ? kMRPreviousTrack : kMRTogglePlayPause;
+            MRMediaRemoteSendCommand(value, NULL);
+        };
+        backdrop = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+        backdrop.userInteractionEnabled = NO;
+    }
+
+    BOOL show = C9PlayerShouldShow();
+    if (!show) {
+        [player removeFromSuperview];
+        [backdrop removeFromSuperview];
+        [progressTimer invalidate];
+        progressTimer = nil;
+        if (hideClock) C9SetClockHidden(NO);
+        return;
+    }
+
+    backdrop.frame = page.bounds;
+    player.frame = page.bounds;
+    player.showsArtwork = showArtwork;
+    player.showsVolume = showVolume;
+    [player setPlaying:isPlaying];
+    [player setArtwork:artworkData ? [UIImage imageWithData:artworkData] : nil];
+
+    if (blurBackground) {
+        if (backdrop.superview != page) [page insertSubview:backdrop atIndex:0];
+    } else {
+        [backdrop removeFromSuperview];
+    }
+    if (player.superview != page) [page addSubview:player];
+    [player setNeedsLayout];
+    C9SetClockHidden(hideClock);
+
+    C9UpdateProgress();
+    if (isPlaying && !progressTimer) {
+        progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) { C9UpdateProgress(); }];
+    } else if (!isPlaying) {
+        [progressTimer invalidate];
+        progressTimer = nil;
+    }
+}
+
+#pragma mark - Now playing data
+
+static void C9FetchNowPlaying(void) {
+    MRMediaRemoteGetNowPlayingInfo(dispatch_get_main_queue(), ^(CFDictionaryRef information) {
+        NSDictionary *info = (__bridge NSDictionary *)information;
+        NSString *title = [info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoTitle] description];
+        hasTrack = title.length > 0;
+        duration = [info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoDuration] doubleValue];
+        elapsedAtTimestamp = [info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoElapsedTime] doubleValue];
+        id stamp = info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoTimestamp];
+        timestamp = [stamp isKindOfClass:[NSDate class]] ? stamp : [NSDate date];
+        playbackRate = [info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoPlaybackRate] doubleValue];
+        id artwork = info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoArtworkData];
+        artworkData = [artwork isKindOfClass:[NSData class]] ? artwork : nil;
+
+        [player setTitle:title
+                  artist:[info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoArtist] description]
+                   album:[info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoAlbum] description]];
+
+        MRMediaRemoteGetNowPlayingApplicationIsPlaying(dispatch_get_main_queue(), ^(Boolean playing) {
+            isPlaying = playing;
+            C9MusicRefresh();
+        });
+    });
+}
+
+%group C9Music
+
+%hook CSMainPageView
+- (void)layoutSubviews {
+    %orig;
+    mainPage = self;
+    if (player.superview == self) {
+        player.frame = self.bounds;
+        backdrop.frame = self.bounds;
+        [self bringSubviewToFront:player];
+    }
+}
+%end
+
+// Hide the stock lock screen player; other adjunct items (Live Activities) stay.
+%hook CSAdjunctItemView
+- (void)layoutSubviews {
+    %orig;
+    BOOL isMediaPlayer = NO;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:self];
+    for (NSInteger visited = 0; queue.count && visited < 200 && !isMediaPlayer; visited++) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        NSString *name = NSStringFromClass([view class]);
+        if ([name containsString:@"NowPlaying"] || [name hasPrefix:@"MRU"]) isMediaPlayer = YES;
+        [queue addObjectsFromArray:view.subviews];
+    }
+    if (isMediaPlayer) self.hidden = YES;
+}
+%end
+
+%hook CSCoverSheetViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    C9FetchNowPlaying();
+}
+%end
+
+%end
+
+static void C9MusicDisplayChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{ C9FetchNowPlaying(); });
+}
+
+%ctor {
+    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"musicEnabled", YES)) return;
+    C9MusicReadSettings();
+    %init(C9Music);
+
+    MRMediaRemoteRegisterForNowPlayingNotifications(dispatch_get_main_queue());
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    for (NSString *name in @[@"kMRMediaRemoteNowPlayingInfoDidChangeNotification",
+                             @"kMRMediaRemoteNowPlayingApplicationIsPlayingDidChangeNotification",
+                             @"kMRMediaRemoteNowPlayingApplicationDidChangeNotification"]) {
+        [center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            C9FetchNowPlaying();
+        }];
+    }
+    [center addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        C9MusicReadSettings();
+        C9MusicRefresh();
+    }];
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, C9MusicDisplayChanged,
+                                    CFSTR("com.apple.iokit.hid.displayStatus"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
