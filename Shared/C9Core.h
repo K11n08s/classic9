@@ -19,6 +19,7 @@ extern NSString *const C9PrefsDomain;
 #define C9_NOTIFY_TEST_LIST       "com.classic9/testNotifications"
 #define C9_NOTIFY_TEST_BANNER     "com.classic9/testBanner"
 #define C9_NOTIFY_DEBUG_ARM       "com.classic9/debugArm"
+#define C9_NOTIFY_CALL_DUMP_ARM   "com.classic9/callDumpArm"
 
 // Posted in-process (NSNotificationCenter) when settings were reloaded.
 extern NSString *const C9SettingsDidChangeNotification;
@@ -37,9 +38,11 @@ BOOL C9TweakEnabled(void);
 
 #pragma mark - Process
 
-// The tweak image loads into SpringBoard and, for the Search module, Spotlight.
+// The tweak image loads into SpringBoard, Spotlight (Search module) and
+// InCallService (Call module).
 BOOL C9IsSpringBoard(void);
 BOOL C9IsSpotlight(void);
+BOOL C9IsInCallService(void);
 
 #pragma mark - Helpers
 

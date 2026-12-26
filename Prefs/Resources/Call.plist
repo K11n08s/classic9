@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Styles the in-call screen like iOS 9. Needs a respring.</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>callEnabled</string>
+			<key>label</key>
+			<string>Enable Call Module</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Appearance</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>callNameFirst</string>
+			<key>label</key>
+			<string>Name Above Status</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>callRingButtons</string>
+			<key>label</key>
+			<string>Ring Buttons</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>callClassicLayout</string>
+			<key>label</key>
+			<string>iOS 9 Button Layout</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Saves the layout of the call screen to a text file for development.</string>
+			<key>label</key>
+			<string>Troubleshooting</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>armCallDump:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Export Call Layout</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>Call</string>
+</dict>
+</plist>

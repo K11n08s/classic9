@@ -68,6 +68,9 @@
 @interface CSAdjunctItemView : UIView
 @end
 
+@interface SBUIPasscodeLockNumberPad : UIView
+@end
+
 #pragma mark - Notifications
 
 @interface NCNotificationShortLookView : UIView

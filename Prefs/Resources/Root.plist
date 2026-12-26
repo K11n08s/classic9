@@ -52,6 +52,16 @@
 		</dict>
 		<dict>
 			<key>c9Plist</key>
+			<string>Passcode</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>C9ListController</string>
+			<key>label</key>
+			<string>Passcode</string>
+		</dict>
+		<dict>
+			<key>c9Plist</key>
 			<string>Notifications</string>
 			<key>cell</key>
 			<string>PSLinkCell</string>
@@ -79,6 +89,22 @@
 			<string>C9ListController</string>
 			<key>label</key>
 			<string>Lock Sound</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Phone</string>
+		</dict>
+		<dict>
+			<key>c9Plist</key>
+			<string>Call</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>C9ListController</string>
+			<key>label</key>
+			<string>Call</string>
 		</dict>
 		<dict>
 			<key>cell</key>

@@ -83,6 +83,17 @@ static UIColor *C9Color(NSString *hex) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+#pragma mark Call
+
+- (void)armCallDump:(PSSpecifier *)specifier {
+    C9Post("com.classic9/callDumpArm");
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Call Layout Dump Ready"
+        message:@"Start a call (voicemail works) and keep the call screen open for a few seconds.\n\nSaved to /var/mobile/Documents/classic9-call-layout.txt"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 #pragma mark Common
 
 - (void)respring:(PSSpecifier *)specifier {

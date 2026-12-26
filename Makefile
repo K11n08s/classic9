@@ -15,6 +15,9 @@ TWEAK_NAME = $(C9_TWEAK)
 $(TWEAK_NAME)_FILES = Shared/C9Core.m Shared/C9NotificationTracker.xm \
 	$(foreach module,$(C9_MODULES),$(wildcard Modules/$(module)/*.m) $(wildcard Modules/$(module)/*.xm))
 $(TWEAK_NAME)_CFLAGS = -fobjc-arc -IShared
+ifneq ($(filter Call Passcode,$(C9_MODULES)),)
+$(TWEAK_NAME)_FILES += Shared/C9RingButton.m
+endif
 $(TWEAK_NAME)_FRAMEWORKS = UIKit QuartzCore AudioToolbox
 ifneq ($(filter Music,$(C9_MODULES)),)
 $(TWEAK_NAME)_FRAMEWORKS += MediaPlayer

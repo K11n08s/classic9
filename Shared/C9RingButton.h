@@ -1,0 +1,27 @@
+// iOS 9 style round buttons: a thin white ring instead of a filled circle,
+// filling with white while touched (passcode keypad) or while active (call
+// buttons such as Mute and Speaker). Used by the Passcode and Call modules.
+
+#import <UIKit/UIKit.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Hides the system's filled circle behind `button` and draws a ring of
+// `diameter` points centered horizontally at the top of the button.
+// Call it from layout code; repeated calls only update the existing ring.
+void C9ApplyRingStyle(UIControl *button, CGFloat diameter);
+
+// Fills the ring (YES) or leaves only the outline (NO).
+void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated);
+
+// Fills the ring while the finger is down, like the iOS 9 keypad.
+void C9AddTouchHighlight(UIControl *button);
+
+// The SF Symbol name of an image, or nil for a non-symbol image.
+NSString *C9SymbolName(UIImage *image);
+
+#ifdef __cplusplus
+}
+#endif

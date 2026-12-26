@@ -65,6 +65,13 @@ BOOL C9IsSpotlight(void) {
     return value;
 }
 
+BOOL C9IsInCallService(void) {
+    static BOOL value;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ value = [[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.InCallService"]; });
+    return value;
+}
+
 #pragma mark - Helpers
 
 UIColor *C9ColorFromHex(NSString *hex, UIColor *fallback) {
