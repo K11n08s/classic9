@@ -7,6 +7,9 @@ include Packages/$(C9_PACKAGE)/package.mk
 TARGET := iphone:clang:16.5:15.0
 ARCHS = arm64 arm64e
 THEOS_PACKAGE_SCHEME = rootless
+# Theos writes debs to "packages" by default. On macOS (case-insensitive) that is
+# the same folder as our "Packages" definitions, so use a distinct name.
+THEOS_PACKAGE_DIR_NAME = build-debs
 INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS)/makefiles/common.mk
