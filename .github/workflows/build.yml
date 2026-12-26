@@ -1,8 +1,8 @@
 name: Build classic9
 
+# Runs only when started by hand from the Actions tab.
 on:
   workflow_dispatch:
-  push:
 
 jobs:
   build:
@@ -23,7 +23,7 @@ jobs:
         run: |
           export THEOS="$HOME/theos"
           export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
-          ./build.sh
+          bash ./build.sh
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
