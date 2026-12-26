@@ -1,6 +1,6 @@
 Package: com.classic9.call
 Name: classic9: Call
-Version: 2.6.0
+Version: 2.7.0
 Architecture: iphoneos-arm64
 Description: iOS 9 style in-call screen. Part of classic9 for iOS 15-17.
 Maintainer: classic9

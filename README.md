@@ -10,7 +10,6 @@ Install everything at once, or only the modules you want.
 | `com.classic9` | All modules in one package |
 | `com.classic9.slider` | Slide to Unlock |
 | `com.classic9.passcode` | Passcode keypad |
-| `com.classic9.notifications` | Notifications |
 | `com.classic9.music` | Music Player |
 | `com.classic9.call` | Call screen |
 | `com.classic9.siri` | Full-screen Siri |
@@ -23,12 +22,9 @@ SlideToUnlock17x packages.
 
 ## Modules
 
-- **Slide to Unlock** – iOS 9 label with glint, scaled to the screen. Swipe right to unlock.
+- **Slide to Unlock** – iOS 9 label with glint, scaled to the screen. Swipe right anywhere on the lock screen to unlock; the label follows your finger.
 - **Passcode** – thin ring keys that fill while touched, like the iOS 9 keypad.
   Experimental, off by default.
-- **Notifications** – the list starts right under the clock, no platters or shadows, hairline separators, square banners,
-  optional blur and an optional "no stacks" mode. Includes test notifications and
-  a layout dump for development.
 - **Music Player** – iOS 9 style lock screen player: progress, title, artist,
   transport buttons, volume and large artwork. Hides the stock player and the clock
   while music is loaded.
@@ -38,7 +34,8 @@ SlideToUnlock17x packages.
   blurred behind, picked up automatically. Buttons are
   recognized by their icons, so any language works.
 - **Siri** – Siri covers the screen with a dark blur, a thin greeting and the
-  blue, red and green iOS 9 waveform. The iOS 17 orb is hidden.
+  blue, red and green iOS 9 waveform, which moves with your voice. The iOS 17 orb
+  is hidden. Siri's own answers and your words stay on top of it.
 - **Volume HUD** – the iOS 9 volume box in the middle of the screen.
 - **Lock Sound** – plays the iOS 9 lock sound. A file at
   `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too) replaces it.
@@ -48,7 +45,7 @@ Settings live in the Settings app. Turning a module on or off needs a respring.
 ## Project layout
 
 ```
-Shared/            settings, helpers, clock finder, ring buttons, notification tracker
+Shared/            settings, helpers, ring buttons, notification tracker
 Modules/<Name>/    one folder per module
 Prefs/             settings bundle used by every package
 Packages/<name>/   control file, filter and module list for each package

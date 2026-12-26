@@ -7,6 +7,8 @@
 #import "C9Core.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
+#import <notify.h>
+#import <substrate.h>
 
 static NSString *promptText;
 static BOOL showPrompt;
@@ -16,6 +18,107 @@ static void C9SiriReadSettings(void) {
     promptText = C9SettingString(@"siriPrompt", @"What can I help you with?");
     showPrompt = C9SettingBool(@"siriShowPrompt", YES);
     showWave = C9SettingBool(@"siriShowWave", YES);
+}
+
+#pragma mark - Speech level
+
+// Siri measures the microphone to animate its orb. Those calls are picked up
+// in whichever process makes them and shared as a Darwin notification state
+// (level 0...1000), so the wave in SpringBoard can follow your voice.
+static const char *kSiriLevelName = "com.classic9/siriLevel";
+static int levelToken = -1;
+static CFAbsoluteTime lastLevelTime;
+
+static void C9PublishLevel(double value) {
+    double level = value < 0.0 ? (value + 60.0) / 60.0 : value; // dB or 0...1
+    if (level > 1.0 && level <= 100.0 && value > 1.0) level = value / 100.0;
+    level = MAX(0.0, MIN(1.0, level));
+    if (levelToken < 0 && notify_register_check(kSiriLevelName, &levelToken) != NOTIFY_STATUS_OK) return;
+    // Write at most 30 times a second.
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastLevelTime < 0.033) return;
+    lastLevelTime = now;
+    notify_set_state(levelToken, ((uint64_t)(level * 1000.0)) | ((uint64_t)(now * 10.0) << 16));
+}
+
+// Level 0...1, or -1 when nothing was measured in the last half second.
+static double C9ReadLevel(void) {
+    static int token = -1;
+    if (token < 0 && notify_register_check(kSiriLevelName, &token) != NOTIFY_STATUS_OK) return -1.0;
+    uint64_t state = 0;
+    notify_get_state(token, &state);
+    double stamp = (double)(state >> 16) / 10.0;
+    if (state == 0 || CFAbsoluteTimeGetCurrent() - stamp > 0.5) return -1.0;
+    return (double)(state & 0xFFFF) / 1000.0;
+}
+
+// Methods that take the microphone power, such as
+// -[SUICAudioLevelSmoother smoothedLevelForMicPower:], are found by name and
+// hooked only when their types are a single float or double.
+static NSMutableSet<NSString *> *hookedLevelMethods;
+
+static void C9HookLevelMethod(Class cls, Method method) {
+    SEL selector = method_getName(method);
+    NSString *key = [NSString stringWithFormat:@"%s %s", class_getName(cls), sel_getName(selector)];
+    if ([hookedLevelMethods containsObject:key]) return;
+    if (method_getNumberOfArguments(method) != 3) return;
+    char ret[16] = {0}, arg[16] = {0};
+    method_getReturnType(method, ret, sizeof(ret));
+    method_getArgumentType(method, 2, arg, sizeof(arg));
+    BOOL argFloat = arg[0] == 'f', argDouble = arg[0] == 'd';
+    if (!argFloat && !argDouble) return;
+    if (ret[0] != 'f' && ret[0] != 'd' && ret[0] != 'v') return;
+    [hookedLevelMethods addObject:key];
+
+    __block IMP original = NULL;
+    id block = nil;
+    if (ret[0] == 'f' && argFloat) {
+        block = ^float(id me, float power) {
+            float result = ((float (*)(id, SEL, float))original)(me, selector, power);
+            C9PublishLevel(result >= 0.0f && result <= 1.0f ? result : power);
+            return result;
+        };
+    } else if (ret[0] == 'd' && argDouble) {
+        block = ^double(id me, double power) {
+            double result = ((double (*)(id, SEL, double))original)(me, selector, power);
+            C9PublishLevel(result >= 0.0 && result <= 1.0 ? result : power);
+            return result;
+        };
+    } else if (ret[0] == 'v' && argFloat) {
+        block = ^(id me, float power) {
+            ((void (*)(id, SEL, float))original)(me, selector, power);
+            C9PublishLevel(power);
+        };
+    } else if (ret[0] == 'v' && argDouble) {
+        block = ^(id me, double power) {
+            ((void (*)(id, SEL, double))original)(me, selector, power);
+            C9PublishLevel(power);
+        };
+    } else {
+        return;
+    }
+    MSHookMessageEx(cls, selector, imp_implementationWithBlock(block), &original);
+}
+
+static void C9FindLevelMethods(void) {
+    if (!hookedLevelMethods) hookedLevelMethods = [NSMutableSet set];
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = class_getName(classes[i]);
+        if (!strstr(name, "Siri") && !strstr(name, "SUIC") && !strstr(name, "AudioLevel") && !strstr(name, "Orb")) continue;
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(classes[i], &methodCount);
+        for (unsigned int m = 0; m < methodCount; m++) {
+            const char *selector = sel_getName(method_getName(methods[m]));
+            if (strcasestr(selector, "micpower") || strcasestr(selector, "audiopower") || strcasestr(selector, "powerlevel") ||
+                strcasestr(selector, "audiolevel") || strcasestr(selector, "inputlevel")) {
+                C9HookLevelMethod(classes[i], methods[m]);
+            }
+        }
+        free(methods);
+    }
+    free(classes);
 }
 
 #pragma mark - Wave
@@ -42,6 +145,7 @@ static const NSInteger kCurvesPerColor = 3;
     CAShapeLayer *_line;
     C9WaveCurve _curves[3][kCurvesPerColor];
     CGFloat _phase;
+    CGFloat _amplitude;
 }
 
 static CGFloat C9Random(CGFloat low, CGFloat high) {
@@ -98,6 +202,10 @@ static CGFloat C9Random(CGFloat low, CGFloat high) {
 - (void)step {
     if (self.hidden || self.window.hidden) return;
     _phase += 0.06;
+    // Follow the voice: tall while speaking, a calm line while quiet.
+    double level = C9ReadLevel();
+    CGFloat target = level < 0.0 ? 0.04 : (CGFloat)MAX(0.04, MIN(1.0, level * 1.6));
+    _amplitude += (target - _amplitude) * (target > _amplitude ? 0.35 : 0.12);
     CGFloat width = self.bounds.size.width, mid = self.bounds.size.height / 2.0;
     NSInteger samples = 120;
 
@@ -110,7 +218,7 @@ static CGFloat C9Random(CGFloat low, CGFloat high) {
             // Each wave breathes; when it fades out it comes back somewhere else.
             CGFloat breath = sin(_phase * curve->speed + color * 1.7 + i * 2.3);
             if (breath < -0.98) [self randomizeCurve:curve];
-            CGFloat height = mid * 0.95 * curve->amplitude * fabs(breath);
+            CGFloat height = mid * 0.95 * curve->amplitude * fabs(breath) * _amplitude;
 
             NSMutableArray<NSValue *> *top = [NSMutableArray arrayWithCapacity:samples + 1];
             for (NSInteger s = 0; s <= samples; s++) {
@@ -249,7 +357,10 @@ static BOOL C9IsOrbView(UIView *view) {
 - (void)setHidden:(BOOL)hidden {
     BOOL wasHidden = self.hidden;
     %orig;
-    if (!hidden && wasHidden && C9IsSiriWindow(self)) C9LayoutSiriBackdrop(self, YES);
+    if (!hidden && wasHidden && C9IsSiriWindow(self)) {
+        C9FindLevelMethods();
+        C9LayoutSiriBackdrop(self, YES);
+    }
 }
 - (void)layoutSubviews {
     %orig;
@@ -262,6 +373,9 @@ static BOOL C9IsOrbView(UIView *view) {
 %ctor {
     if (!C9TweakEnabled() || !C9SettingBool(@"siriEnabled", YES)) return;
     if (C9SettingBool(@"siriHideOrb", YES)) %init(C9SiriOrb);
+    // Siri frameworks may load late, so look again after a while.
+    C9FindLevelMethods();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9FindLevelMethods(); });
     if (!C9IsSpringBoard()) return;
     C9SiriReadSettings();
     %init(C9Siri);

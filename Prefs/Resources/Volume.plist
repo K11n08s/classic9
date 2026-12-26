@@ -25,6 +25,20 @@
 			<string>iOS 9 Volume HUD</string>
 		</dict>
 		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>volumeRingerSwitch</string>
+			<key>label</key>
+			<string>Ring/Silent Switch HUD</string>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
@@ -73,6 +87,20 @@
 			<string>ringerTitle</string>
 			<key>label</key>
 			<string>Ringer</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>default</key>
+			<string>Silent</string>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>silentTitle</string>
+			<key>label</key>
+			<string>Silent</string>
 		</dict>
 	</array>
 	<key>title</key>

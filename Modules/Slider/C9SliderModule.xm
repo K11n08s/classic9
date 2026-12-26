@@ -8,6 +8,7 @@
 // only then is the unlock requested (Face ID or the passcode).
 
 #import "C9Core.h"
+#import <objc/runtime.h>
 #import "C9SlideView.h"
 
 // Slider center measured from the bottom, as a fraction of the screen height.
@@ -58,7 +59,9 @@ static void C9SliderRefresh(void) {
     if (slideView.superview != page) [page addSubview:slideView];
     CGFloat height = page.bounds.size.height;
     CGFloat centerY = height * (1.0 - kSliderCenterFromBottom);
-    slideView.frame = CGRectMake(0, round(centerY - kSliderBandHeight / 2.0), page.bounds.size.width, kSliderBandHeight);
+    // bounds and center, not frame: the label may be moved by a swipe right now.
+    slideView.bounds = CGRectMake(0, 0, page.bounds.size.width, kSliderBandHeight);
+    slideView.center = CGPointMake(page.bounds.size.width / 2.0, round(centerY));
     [slideView applyText:sliderText fontSize:fontSize color:sliderColor showChevron:showChevron];
     [page bringSubviewToFront:slideView];
 
@@ -109,6 +112,73 @@ static void C9SlideUnlock(CSScrollView *scrollView) {
     });
 }
 
+#pragma mark - Swipe
+
+// The swipe is read by a gesture of its own on the main lock screen page, so it
+// does not depend on how the system pager scrolls. A swipe to the right moves
+// the label along with the finger and unlocks past a quarter of the screen.
+@interface C9SlideGesture : NSObject <UIGestureRecognizerDelegate>
+@end
+
+static C9SlideGesture *slideGesture;
+
+static BOOL C9SlideAllowed(void) {
+    return onLockScreen && sliderEnabled && !unlockPending && C9IsUILocked();
+}
+
+@implementation C9SlideGesture
+- (BOOL)gestureRecognizerShouldBegin:(UIPanGestureRecognizer *)pan {
+    if (!C9SlideAllowed()) return NO;
+    CGPoint velocity = [pan velocityInView:pan.view];
+    return velocity.x > 0.0 && velocity.x > fabs(velocity.y) * 1.2;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+- (void)panned:(UIPanGestureRecognizer *)pan {
+    CGFloat width = pan.view.bounds.size.width;
+    CGFloat travel = MAX(0.0, [pan translationInView:pan.view].x);
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan:
+        case UIGestureRecognizerStateChanged:
+            slideView.transform = CGAffineTransformMakeTranslation(travel, 0.0);
+            slideView.alpha = MAX(0.0, 1.0 - travel / (width * 0.5));
+            if (width > 0.0 && travel > width * kUnlockDistance && C9SlideAllowed()) {
+                unlockPending = YES;
+                pan.enabled = NO; // ends this swipe
+                pan.enabled = YES;
+                C9RequestUnlock();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    unlockPending = NO;
+                    slideView.transform = CGAffineTransformIdentity;
+                    slideView.alpha = 1.0;
+                });
+            }
+            break;
+        default:
+            if (!unlockPending) {
+                [UIView animateWithDuration:0.25 animations:^{
+                    slideView.transform = CGAffineTransformIdentity;
+                    slideView.alpha = 1.0;
+                }];
+            }
+            break;
+    }
+}
+@end
+
+static void C9AttachSlideGesture(UIView *page) {
+    static const void *kAttachedKey = &kAttachedKey;
+    if (objc_getAssociatedObject(page, kAttachedKey)) return;
+    if (!slideGesture) slideGesture = [[C9SlideGesture alloc] init];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:slideGesture action:@selector(panned:)];
+    pan.delegate = slideGesture;
+    pan.cancelsTouchesInView = NO;
+    pan.delaysTouchesBegan = NO;
+    [page addGestureRecognizer:pan];
+    objc_setAssociatedObject(page, kAttachedKey, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 static void C9HideView(UIView *view) {
     view.alpha = 0.0;
     view.hidden = YES;
@@ -120,6 +190,7 @@ static void C9HideView(UIView *view) {
 - (void)layoutSubviews {
     %orig;
     mainPage = self;
+    C9AttachSlideGesture(self);
     C9SliderRefresh();
 }
 %end
@@ -154,6 +225,14 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 - (void)setContentOffset:(CGPoint)offset {
     %orig;
     C9CheckSlide(self, YES);
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (gesture == self.panGestureRecognizer && C9SlideAllowed() && mainPage) {
+        CGPoint velocity = [self.panGestureRecognizer velocityInView:self];
+        BOOL onMainPage = fabs(self.contentOffset.x - C9MainPageOffsetX(self)) < 2.0;
+        if (onMainPage && velocity.x > 0.0 && velocity.x > fabs(velocity.y)) return NO;
+    }
+    return %orig;
 }
 - (void)_bs_didEndScrolling {
     %orig;

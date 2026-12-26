@@ -157,15 +157,12 @@ static void C9MoveCenter(UIView *view, CGPoint target, UIView *root, UILabel *ca
 static const void *kBackgroundKey = &kBackgroundKey;
 static NSString *const kCustomBackgroundFolder = @"/var/mobile/Library/classic9";
 
-// Only views that are certainly a background are hidden. Containers are never
-// touched: while the call screen is being built they are still empty and would
-// otherwise be mistaken for backgrounds.
-static BOOL C9IsBackgroundView(UIView *view) {
-    if ([view isKindOfClass:[UIImageView class]] || [view isKindOfClass:[UIVisualEffectView class]]) return YES;
-    NSString *name = NSStringFromClass([view class]);
-    for (NSString *word in @[@"Background", @"Poster", @"Gradient", @"Backdrop", @"Wallpaper"]) {
-        if ([name containsString:word]) return YES;
-    }
+// True when a view holds part of the call screen: a label or a control.
+static BOOL C9HoldsCallContent(UIView *view, NSInteger depth) {
+    if (!view || depth > 14) return NO;
+    if ([view isKindOfClass:[UIControl class]]) return YES;
+    if ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length) return YES;
+    for (UIView *subview in view.subviews) if (C9HoldsCallContent(subview, depth + 1)) return YES;
     return NO;
 }
 
@@ -182,23 +179,14 @@ static UIImage *C9CustomCallBackground(void) {
     return nil;
 }
 
-static const void *kHiddenBackgroundsKey = &kHiddenBackgroundsKey;
-
-// iOS 9 drew the call over a dark blur of whatever was behind it, so the
-// colors of the wallpaper or the app showed through. The iOS 17 gray gradient
-// (or contact poster) is hidden and replaced with that blur, or with black.
-// A picture at /var/mobile/Library/classic9/call-background.jpg is blurred instead.
+// iOS 9 drew the call over a dark blur of the wallpaper. The backdrop is put
+// right under the lowest view that holds call content, so the iOS 17 gray
+// gradient or poster below it is covered, while nothing of the system is hidden
+// or changed. A picture chosen in Settings replaces the wallpaper.
 static void C9ApplyCallBackground(UIView *root) {
     UIView *backdrop = objc_getAssociatedObject(root, kBackgroundKey);
-    NSHashTable<UIView *> *hidden = objc_getAssociatedObject(root, kHiddenBackgroundsKey);
-    if (!hidden) {
-        hidden = [NSHashTable weakObjectsHashTable];
-        objc_setAssociatedObject(root, kHiddenBackgroundsKey, hidden, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
     if (backgroundMode == 0) {
         [backdrop removeFromSuperview];
-        for (UIView *view in hidden) view.alpha = 1.0;
-        [hidden removeAllObjects];
         return;
     }
     NSData *picture = C9SettingData(@"callBackgroundImage") ?: C9SettingData(@"callWallpaperImage");
@@ -208,9 +196,8 @@ static void C9ApplyCallBackground(UIView *root) {
         backdrop = [[UIView alloc] init];
         backdrop.tag = signature;
         backdrop.userInteractionEnabled = NO;
-        if (backgroundMode == 2) {
-            backdrop.backgroundColor = [UIColor blackColor];
-        } else {
+        backdrop.backgroundColor = [UIColor blackColor];
+        if (backgroundMode != 2) {
             UIImage *custom = C9CustomCallBackground();
             if (custom) {
                 UIImageView *imageView = [[UIImageView alloc] initWithImage:custom];
@@ -226,18 +213,20 @@ static void C9ApplyCallBackground(UIView *root) {
         }
         objc_setAssociatedObject(root, kBackgroundKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    CGSize full = root.bounds.size;
-    for (UIView *subview in root.subviews) {
-        if (subview == backdrop) continue;
-        BOOL fullScreen = subview.bounds.size.width >= full.width * 0.95 && subview.bounds.size.height >= full.height * 0.95;
-        if (fullScreen && C9IsBackgroundView(subview)) {
-            subview.alpha = 0.0;
-            [hidden addObject:subview];
-        }
-    }
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
-    if (backdrop.superview != root) [root insertSubview:backdrop atIndex:0];
+
+    NSUInteger index = 0;
+    for (UIView *subview in root.subviews) {
+        if (subview == backdrop) continue;
+        if (C9HoldsCallContent(subview, 0)) break;
+        index++;
+    }
+    if (backdrop.superview != root) [root insertSubview:backdrop atIndex:index];
+    else if ([root.subviews indexOfObject:backdrop] != index) {
+        [backdrop removeFromSuperview];
+        [root insertSubview:backdrop atIndex:index];
+    }
 }
 
 #pragma mark - Contacts button
@@ -517,8 +506,12 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
     NSString *name = NSStringFromClass([self class]);
     if (!([name hasPrefix:@"PH"] || [name hasPrefix:@"ICS"])) return;
     UIView *root = self.view;
-    if (root.bounds.size.width < root.window.bounds.size.width * 0.9) return;
-    C9StyleCallScreen(root);
+    if (!root.window || root.bounds.size.width < root.window.bounds.size.width * 0.9) return;
+    @try {
+        C9StyleCallScreen(root);
+    } @catch (NSException *exception) {
+        NSLog(@"[classic9] call styling failed: %@", exception);
+    }
     if (dumpArmed) {
         dumpArmed = NO;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9WriteCallDump(root); });

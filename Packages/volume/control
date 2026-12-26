@@ -1,6 +1,6 @@
 Package: com.classic9.volume
 Name: classic9: Volume HUD
-Version: 2.6.0
+Version: 2.7.0
 Architecture: iphoneos-arm64
 Description: The iOS 9 volume HUD in the middle of the screen. Part of classic9 for iOS 15-17.
 Maintainer: classic9

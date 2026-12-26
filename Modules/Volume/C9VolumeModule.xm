@@ -5,6 +5,7 @@
 // AVSystemController; the stock HUD is hidden.
 
 #import "C9Core.h"
+#import <notify.h>
 
 static const NSInteger kSegments = 16;
 static const CGFloat kHUDSize = 155.0;
@@ -12,12 +13,16 @@ static const NSTimeInterval kVisibleTime = 1.5;
 
 static NSString *volumeTitle;
 static NSString *ringerTitle;
+static NSString *silentTitle;
 static BOOL showTitle;
+static BOOL ringerSwitchHUD;
 
 static void C9VolumeReadSettings(void) {
     volumeTitle = C9SettingString(@"volumeTitle", @"Volume");
     ringerTitle = C9SettingString(@"ringerTitle", @"Ringer");
+    silentTitle = C9SettingString(@"silentTitle", @"Silent");
     showTitle = C9SettingBool(@"volumeShowTitle", YES);
+    ringerSwitchHUD = C9SettingBool(@"volumeRingerSwitch", YES);
 }
 
 @interface AVSystemController : NSObject
@@ -29,10 +34,20 @@ static void C9VolumeReadSettings(void) {
 @interface SBVolumeControl : NSObject
 @end
 
+@interface SBRingerControl : NSObject
+@end
+
+@interface SBVolumeHardwareButton : NSObject
+@end
+
+@interface SBRingerHUDViewController : UIViewController
+@end
+
 #pragma mark - HUD
 
 @interface C9VolumeHUDView : UIView
 - (void)showVolume:(float)volume ringer:(BOOL)ringer;
+- (void)showRingerSwitch:(BOOL)silent;
 @end
 
 @implementation C9VolumeHUDView {
@@ -99,8 +114,19 @@ static void C9VolumeReadSettings(void) {
 
     NSInteger filled = (NSInteger)lroundf(volume * kSegments);
     for (NSInteger i = 0; i < kSegments; i++) {
+        _segments[i].hidden = NO;
         _segments[i].backgroundColor = i < filled ? [UIColor colorWithWhite:0.15 alpha:1.0] : [UIColor colorWithWhite:0.15 alpha:0.18];
     }
+    [self setNeedsLayout];
+}
+
+// The Ring/Silent switch: a bell (crossed out when silent) and a title, no bar.
+- (void)showRingerSwitch:(BOOL)silent {
+    _title.hidden = !showTitle;
+    _title.text = silent ? silentTitle : ringerTitle;
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:56 weight:UIImageSymbolWeightRegular];
+    _icon.image = [UIImage systemImageNamed:(silent ? @"bell.slash.fill" : @"bell.fill") withConfiguration:config];
+    for (UIView *segment in _segments) segment.hidden = YES;
     [self setNeedsLayout];
 }
 
@@ -119,10 +145,10 @@ static UIWindowScene *C9MainScene(void) {
     return nil;
 }
 
-static void C9ShowHUD(float volume, BOOL ringer) {
+static BOOL C9PrepareHUD(void) {
     if (!hudWindow) {
         UIWindowScene *scene = C9MainScene();
-        if (!scene) return;
+        if (!scene) return NO;
         hudWindow = [[UIWindow alloc] initWithWindowScene:scene];
         hudWindow.windowLevel = 10000.0;
         hudWindow.userInteractionEnabled = NO;
@@ -134,8 +160,10 @@ static void C9ShowHUD(float volume, BOOL ringer) {
     }
     hudWindow.frame = hudWindow.windowScene.coordinateSpace.bounds;
     hudView.center = CGPointMake(CGRectGetMidX(hudWindow.bounds), CGRectGetMidY(hudWindow.bounds));
-    [hudView showVolume:volume ringer:ringer];
+    return YES;
+}
 
+static void C9PresentHUD(void) {
     if (hudWindow.hidden || hudView.alpha < 1.0) {
         hudWindow.hidden = NO;
         [UIView animateWithDuration:0.15 animations:^{ hudView.alpha = 1.0; }];
@@ -149,14 +177,41 @@ static void C9ShowHUD(float volume, BOOL ringer) {
     });
 }
 
-// Reads the volume of whatever the buttons control right now and shows it.
-static void C9ShowCurrentVolume(void) {
+static void C9ShowHUD(float volume, BOOL ringer) {
+    if (!C9PrepareHUD()) return;
+    [hudView showVolume:volume ringer:ringer];
+    C9PresentHUD();
+}
+
+static void C9ShowRingerSwitch(BOOL silent) {
+    if (!C9PrepareHUD()) return;
+    [hudView showRingerSwitch:silent];
+    C9PresentHUD();
+}
+
+// Volume and category last seen. Opening an app or Siri switches the audio
+// category (and with it the volume the buttons control); that is not a change
+// made by the user, so it must not show the HUD.
+static float lastVolume = -1.0f;
+static NSString *lastCategory;
+static CFAbsoluteTime lastUserAction = 0;
+
+// Reads the volume of whatever the buttons control right now and shows it:
+// always after a button press, otherwise only when the value really changed
+// within the same category.
+static void C9ShowCurrentVolume(BOOL userAction) {
     AVSystemController *controller = [NSClassFromString(@"AVSystemController") respondsToSelector:@selector(sharedAVSystemController)]
         ? [NSClassFromString(@"AVSystemController") sharedAVSystemController] : nil;
     float volume = 0.0;
     NSString *category = nil;
     if (![controller respondsToSelector:@selector(getActiveCategoryVolume:andName:)] ||
         ![controller getActiveCategoryVolume:&volume andName:&category]) return;
+    BOOL sameCategory = lastCategory && [category isEqualToString:lastCategory];
+    BOOL changed = sameCategory && fabsf(volume - lastVolume) > 0.001f;
+    lastVolume = volume;
+    lastCategory = category;
+    BOOL recentPress = CFAbsoluteTimeGetCurrent() - lastUserAction < 0.6;
+    if (!userAction && !recentPress && !changed) return;
     BOOL ringer = [category isEqualToString:@"Ringtone"];
     C9ShowHUD(volume, ringer);
 }
@@ -164,13 +219,14 @@ static void C9ShowCurrentVolume(void) {
 // The same change can arrive from several sources within a few milliseconds.
 static CFAbsoluteTime lastShown = 0;
 
-static void C9VolumeDidChange(void) {
+static void C9VolumeDidChange(BOOL userAction) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastShown < 0.03) return;
+    if (userAction) lastUserAction = now;
+    if (now - lastShown < 0.03 && !userAction) return;
     lastShown = now;
     // Let the new value settle before reading it.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        C9ShowCurrentVolume();
+        C9ShowCurrentVolume(userAction);
     });
 }
 
@@ -178,7 +234,7 @@ static void C9VolumeChanged(NSNotification *note) {
     NSDictionary *info = note.userInfo;
     NSString *reason = info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
     if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ C9VolumeDidChange(); });
+    dispatch_async(dispatch_get_main_queue(), ^{ C9VolumeDidChange(NO); });
 }
 
 #pragma mark - Stock HUD
@@ -186,8 +242,7 @@ static void C9VolumeChanged(NSNotification *note) {
 static void C9HideStockHUD(UIViewController *controller) {
     controller.view.alpha = 0.0;
     controller.view.hidden = YES;
-    // The stock HUD only lays out when the volume buttons are used.
-    C9VolumeDidChange();
+    C9VolumeDidChange(NO);
 }
 
 %group C9Volume
@@ -196,15 +251,49 @@ static void C9HideStockHUD(UIViewController *controller) {
 %hook SBVolumeControl
 - (void)increaseVolume {
     %orig;
-    C9VolumeDidChange();
+    C9VolumeDidChange(YES);
 }
 - (void)decreaseVolume {
     %orig;
-    C9VolumeDidChange();
+    C9VolumeDidChange(YES);
 }
 - (void)_effectiveVolumeChanged:(NSNotification *)note {
     %orig;
-    C9VolumeDidChange();
+    C9VolumeDidChange(NO);
+}
+%end
+
+// The physical volume buttons.
+%hook SBVolumeHardwareButton
+- (void)volumeIncreasePress:(id)event {
+    %orig;
+    C9VolumeDidChange(YES);
+}
+- (void)volumeDecreasePress:(id)event {
+    %orig;
+    C9VolumeDidChange(YES);
+}
+%end
+
+// The Ring/Silent switch: the stock indicator (at the top, or in the Dynamic
+// Island) is not shown; the iOS 9 HUD appears in the middle instead. The new
+// state is read from the public "ringerstate" notification.
+%hook SBRingerControl
+- (void)activateRingerHUDFromMuteSwitch:(int)state {
+    if (!ringerSwitchHUD) %orig;
+}
+- (void)activateRingerHUD:(int)type withInitialVolume:(float)volume fromSource:(int)source {
+    if (!ringerSwitchHUD) %orig;
+}
+%end
+
+%hook SBRingerHUDViewController
+- (void)viewWillLayoutSubviews {
+    %orig;
+    if (ringerSwitchHUD) {
+        self.view.alpha = 0.0;
+        self.view.hidden = YES;
+    }
 }
 %end
 
@@ -247,6 +336,13 @@ static void C9HideStockHUD(UIViewController *controller) {
     [[NSNotificationCenter defaultCenter] addObserverForName:notification object:nil queue:nil usingBlock:^(NSNotification *note) {
         C9VolumeChanged(note);
     }];
+    int ringerToken = 0;
+    notify_register_dispatch("com.apple.springboard.ringerstate", &ringerToken, dispatch_get_main_queue(), ^(int token) {
+        if (!ringerSwitchHUD) return;
+        uint64_t state = 1;
+        notify_get_state(token, &state);
+        C9ShowRingerSwitch(state == 0);
+    });
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9VolumeReadSettings();
     }];
