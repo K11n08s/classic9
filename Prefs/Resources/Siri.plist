@@ -80,6 +80,20 @@
 			<key>label</key>
 			<string>Show iOS 9 Wave</string>
 		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>siriHideOrb</string>
+			<key>label</key>
+			<string>Hide iOS 17 Orb</string>
+		</dict>
 	</array>
 	<key>title</key>
 	<string>Siri</string>

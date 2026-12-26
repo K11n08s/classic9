@@ -139,9 +139,17 @@ static BOOL C9IsStockPlayerClass(NSString *name) {
     return [name hasPrefix:@"MRU"] || [name containsString:@"NowPlaying"] || [name containsString:@"MediaControls"];
 }
 
-// Outermost stock media views under `view`.
+// The stock player lives in the lock screen's adjunct list (a stack view owned
+// by CSNotificationAdjunctListViewController), next to Live Activities. That
+// whole list is hidden while the iOS 9 player is showing. Stray media views
+// outside it are collected too.
 static void C9CollectStockPlayers(UIView *view, NSInteger depth, NSMutableArray<UIView *> *found) {
     if (!view || depth > 34 || view == player) return;
+    UIViewController *owner = C9OwningController(view);
+    if (owner.view == view && [NSStringFromClass([owner class]) containsString:@"AdjunctList"]) {
+        [found addObject:view];
+        return;
+    }
     if (C9IsStockPlayerClass(NSStringFromClass([view class]))) {
         [found addObject:view];
         return;
@@ -161,6 +169,14 @@ static void C9UpdateStockPlayer(UIView *root) {
     NSMutableArray<UIView *> *found = [NSMutableArray array];
     C9CollectStockPlayers(root, 0, found);
     for (UIView *media in found) {
+        UIViewController *owner = C9OwningController(media);
+        if (owner.view == media) {
+            if (!media.hidden) {
+                media.hidden = YES;
+                [hiddenStockViews addObject:media];
+            }
+            continue;
+        }
         // Climb to the list item holding the player: stop at lists, scroll views
         // and anything clearly larger than the player.
         UIView *item = media;

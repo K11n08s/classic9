@@ -41,8 +41,8 @@ BOOL C9TweakEnabled(void);
 
 #pragma mark - Process
 
-// The tweak image loads into SpringBoard, Spotlight (Search module) and
-// InCallService (Call module).
+// The tweak image loads into SpringBoard, InCallService (Call module) and the
+// Siri processes (Siri module).
 BOOL C9IsSpringBoard(void);
 BOOL C9IsSpotlight(void);
 BOOL C9IsInCallService(void);

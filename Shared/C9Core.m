@@ -184,6 +184,22 @@ static void C9DumpScreenTree(UIView *view, NSInteger depth, NSMutableString *out
     if (controller.view == view) [line appendFormat:@" <%@>", NSStringFromClass([controller class])];
     [out appendFormat:@"%@\n", line];
     if (view.hidden) return;
+    // For button-sized controls, list the layers that are not views: fills and
+    // glyphs are often drawn there.
+    if ([view isKindOfClass:[UIControl class]] && view.bounds.size.width >= 50.0 && view.bounds.size.width <= 130.0) {
+        NSMutableArray *layers = [NSMutableArray arrayWithObject:view.layer];
+        for (UIView *subview in view.subviews) [layers addObject:subview.layer];
+        for (CALayer *owner in layers) {
+            for (CALayer *sublayer in owner.sublayers) {
+                if ([sublayer.delegate isKindOfClass:[UIView class]]) continue;
+                CGRect lf = sublayer.frame;
+                [out appendFormat:@"%*s  layer %@ (%.0f,%.0f,%.0f,%.0f) contents=%@ bg=%@ filters=%lu comp=%@ opacity=%.2f\n",
+                    (int)depth, "", NSStringFromClass([sublayer class]), lf.origin.x, lf.origin.y, lf.size.width, lf.size.height,
+                    sublayer.contents ? @"yes" : @"no", sublayer.backgroundColor ? @"yes" : @"no",
+                    (unsigned long)sublayer.filters.count, sublayer.compositingFilter ?: @"-", sublayer.opacity];
+            }
+        }
+    }
     for (UIView *subview in view.subviews) C9DumpScreenTree(subview, depth + 1, out);
 }
 
@@ -207,6 +223,67 @@ static void C9WriteScreenDump(void) {
 static void C9ScreenDumpCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kScreenDumpDelay * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         C9WriteScreenDump();
+    });
+}
+
+#pragma mark - Wallpaper snapshot
+
+// The call screen runs in its own process and cannot see the wallpaper. The
+// lock screen wallpaper window in SpringBoard keeps a snapshot image of the
+// poster (PBUISnapshotReplicaView > UIImageView). A small copy of it is saved
+// in the settings, which the call screen can read.
+static UIImage *C9ImageInView(UIView *view, NSInteger depth) {
+    if (!view || depth > 20) return nil;
+    if ([NSStringFromClass([view class]) containsString:@"SnapshotReplica"]) {
+        for (UIView *subview in view.subviews) {
+            if (![subview isKindOfClass:[UIImageView class]]) continue;
+            UIImage *image = ((UIImageView *)subview).image;
+            if (image) return image;
+            id contents = subview.layer.contents;
+            if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID()) {
+                return [UIImage imageWithCGImage:(__bridge CGImageRef)contents];
+            }
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        UIImage *image = C9ImageInView(subview, depth + 1);
+        if (image) return image;
+    }
+    return nil;
+}
+
+static void C9SaveWallpaperSnapshot(void) {
+    UIImage *wallpaper = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (![NSStringFromClass([window class]) containsString:@"Wallpaper"]) continue;
+            wallpaper = C9ImageInView(window, 0);
+            if (wallpaper) break;
+        }
+        if (wallpaper) break;
+    }
+    if (!wallpaper || wallpaper.size.width <= 0) return;
+
+    CGFloat width = 240.0;
+    CGSize size = CGSizeMake(width, round(wallpaper.size.height * width / wallpaper.size.width));
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *small = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [wallpaper drawInRect:CGRectMake(0, 0, size.width, size.height)];
+    }];
+    NSData *data = UIImageJPEGRepresentation(small, 0.75);
+    if (!data || [data isEqualToData:C9SettingData(@"callWallpaperImage")]) return;
+
+    CFStringRef domain = (__bridge CFStringRef)C9PrefsDomain;
+    CFPreferencesSetAppValue(CFSTR("callWallpaperImage"), (__bridge CFDataRef)data, domain);
+    CFPreferencesAppSynchronize(domain);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, NULL, YES);
+}
+
+static void C9DisplayChangedForWallpaper(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    // Give the wallpaper a moment to be drawn after the screen turns on.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (C9TweakEnabled() && C9SettingBool(@"callEnabled", YES)) C9SaveWallpaperSnapshot();
     });
 }
 
@@ -244,6 +321,11 @@ __attribute__((constructor)) static void C9CoreInit(void) {
     CFNotificationCenterAddObserver(darwin, NULL, C9SettingsChangedCallback, CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, CFNotificationSuspensionBehaviorCoalesce);
     CFNotificationCenterAddObserver(darwin, NULL, C9ScreenDumpCallback, CFSTR(C9_NOTIFY_SCREEN_DUMP), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     if (!C9IsSpringBoard()) return;
+    CFNotificationCenterAddObserver(darwin, NULL, C9DisplayChangedForWallpaper, CFSTR("com.apple.iokit.hid.displayStatus"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    // Also take a snapshot shortly after SpringBoard starts.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        C9DisplayChangedForWallpaper(NULL, NULL, NULL, NULL, NULL);
+    });
     CFNotificationCenterAddObserver(darwin, NULL, C9OpenContactsCallback, CFSTR(C9_NOTIFY_OPEN_CONTACTS), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(darwin, NULL, C9RespringCallback, CFSTR(C9_NOTIFY_RESPRING), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }

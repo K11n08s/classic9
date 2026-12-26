@@ -37,9 +37,26 @@ static void C9StyleKey(UIControl *key) {
 }
 %end
 
+// Style every key whenever the keypad lays out, so no key is missed.
+%hook SBUIPasscodeLockNumberPad
+- (void)layoutSubviews {
+    %orig;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:self];
+    for (NSUInteger visited = 0; queue.count && visited < 200; visited++) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        if ([NSStringFromClass([view class]) isEqualToString:@"SBPasscodeNumberPadButton"]) {
+            C9StyleKey((UIControl *)view);
+            continue;
+        }
+        [queue addObjectsFromArray:view.subviews];
+    }
+}
+%end
+
 %end
 
 %ctor {
-    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"passcodeEnabled", YES)) return;
+    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"passcodeEnabled", NO)) return;
     %init(C9Passcode);
 }

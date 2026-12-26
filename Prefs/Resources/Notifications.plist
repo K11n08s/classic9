@@ -32,6 +32,20 @@
 			<key>defaults</key>
 			<string>com.classic9.prefs</string>
 			<key>key</key>
+			<string>notificationsAtTop</string>
+			<key>label</key>
+			<string>Start Under the Clock</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
 			<string>bannersEnabled</string>
 			<key>label</key>
 			<string>Square Banners</string>

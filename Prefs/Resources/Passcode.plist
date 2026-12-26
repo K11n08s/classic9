@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>iOS 9 passcode keypad: thin ring keys that fill while touched. Needs a respring.</string>
+			<string>iOS 9 passcode keypad: thin ring keys that fill while touched. Experimental and off by default while it is being finished. Needs a respring.</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
@@ -16,7 +16,7 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>default</key>
-			<true/>
+			<false/>
 			<key>defaults</key>
 			<string>com.classic9.prefs</string>
 			<key>key</key>

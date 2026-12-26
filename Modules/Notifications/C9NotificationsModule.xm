@@ -169,6 +169,22 @@ static void C9UpdateListBlur(void) {
 
 static __weak BBServer *bulletinServer;
 
+// iOS 17 fills the lock screen list from the bottom. iOS 9 started it right
+// under the clock.
+%group C9NotificationsTop
+%hook NCNotificationListView
+- (BOOL)layoutFromBottom {
+    return NO;
+}
+- (void)setLayoutFromBottom:(BOOL)fromBottom {
+    %orig(NO);
+}
+- (BOOL)_isLayoutFromBottomUp {
+    return NO;
+}
+%end
+%end
+
 %group C9BulletinCapture
 %hook BBServer
 - (id)initWithQueue:(id)queue {
@@ -381,6 +397,7 @@ static void C9DisplayCallback(CFNotificationCenterRef center, void *observer, CF
     %init(C9Notifications);
     %init(C9BulletinCapture);
     if (C9SettingBool(@"groupingDisabled", NO)) %init(C9NoStacks);
+    if (C9SettingBool(@"notificationsAtTop", YES)) %init(C9NotificationsTop);
 
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {

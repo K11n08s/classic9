@@ -9,14 +9,12 @@ Install everything at once, or only the modules you want.
 |---|---|
 | `com.classic9` | All modules in one package |
 | `com.classic9.slider` | Slide to Unlock |
-| `com.classic9.clock` | Clock layout |
 | `com.classic9.passcode` | Passcode keypad |
 | `com.classic9.notifications` | Notifications |
 | `com.classic9.music` | Music Player |
 | `com.classic9.call` | Call screen |
 | `com.classic9.siri` | Full-screen Siri |
 | `com.classic9.volume` | Volume HUD |
-| `com.classic9.search` | Spotlight Search |
 | `com.classic9.locksound` | Lock Sound |
 
 Single-module packages can be installed together. The all-in-one package
@@ -26,9 +24,9 @@ SlideToUnlock17x packages.
 ## Modules
 
 - **Slide to Unlock** – iOS 9 label with glint, scaled to the screen. Swipe right to unlock.
-- **Clock** – time on top with the date underneath, as on iOS 9.
-- **Passcode** – thin ring keys that fill while touched and thin digits, like the iOS 9 keypad.
-- **Notifications** – no platters or shadows, hairline separators, square banners,
+- **Passcode** – thin ring keys that fill while touched, like the iOS 9 keypad.
+  Experimental, off by default.
+- **Notifications** – the list starts right under the clock, no platters or shadows, hairline separators, square banners,
   optional blur and an optional "no stacks" mode. Includes test notifications and
   a layout dump for development.
 - **Music Player** – iOS 9 style lock screen player: progress, title, artist,
@@ -36,11 +34,12 @@ SlideToUnlock17x packages.
   while music is loaded.
 - **Call** – iOS 9 in-call screen: name above the status line in a thin font, ring
   buttons in the iOS 9 order (with Contacts back in the sixth place) in the middle of
-  the screen, the End button alone at the bottom and a dark blur behind. Buttons are
+  the screen, the End button alone at the bottom and your lock screen wallpaper
+  blurred behind, picked up automatically. Buttons are
   recognized by their icons, so any language works.
-- **Siri** – Siri covers the screen with a dark blur, a thin greeting and the iOS 9 wave.
+- **Siri** – Siri covers the screen with a dark blur, a thin greeting and the
+  blue, red and green iOS 9 waveform. The iOS 17 orb is hidden.
 - **Volume HUD** – the iOS 9 volume box in the middle of the screen.
-- **Search** – Spotlight with the search field at the top instead of above the keyboard.
 - **Lock Sound** – plays the iOS 9 lock sound. A file at
   `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too) replaces it.
 

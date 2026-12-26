@@ -4,7 +4,7 @@
 #   ./build.sh slider          -> only the Slide to Unlock package
 set -e
 cd "$(dirname "$0")"
-PACKAGES="${*:-all slider clock passcode notifications music locksound call siri volume search}"
+PACKAGES="${*:-all slider passcode notifications music locksound call siri volume}"
 mkdir -p dist
 
 value() { sed -n "s/^$1 = //p" "Packages/$2/package.mk"; }

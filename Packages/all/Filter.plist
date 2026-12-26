@@ -1,1 +1,1 @@
-{ Filter = { Bundles = ( "com.apple.springboard", "com.apple.Spotlight", "com.apple.InCallService" ); }; }
+{ Filter = { Bundles = ( "com.apple.springboard", "com.apple.InCallService", "com.apple.SiriViewService", "com.apple.siri" ); }; }

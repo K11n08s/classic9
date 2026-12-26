@@ -20,45 +20,68 @@ static void C9SiriReadSettings(void) {
 
 #pragma mark - Wave
 
-// The iOS 9 Siri waveform: overlapping pink, cyan and blue waves that blend
-// into white where they meet, over a thin white line.
+// The iOS 9 Siri waveform: blue, red and green ribbons made of several thin
+// sine waves each. They are brightest in the middle, fade out towards the
+// edges and add up to white where they cross, over a thin white line.
 @interface C9SiriWaveView : UIView
 @end
 
+typedef struct {
+    CGFloat offset;     // center of the wave along x, in -1...1
+    CGFloat width;      // horizontal spread
+    CGFloat amplitude;  // 0...1
+    CGFloat speed;
+    CGFloat frequency;
+} C9WaveCurve;
+
+static const NSInteger kCurvesPerColor = 3;
+
 @implementation C9SiriWaveView {
     CADisplayLink *_link;
-    NSArray<CAShapeLayer *> *_waves;
+    NSArray<CAShapeLayer *> *_shapes;
     CAShapeLayer *_line;
+    C9WaveCurve _curves[3][kCurvesPerColor];
     CGFloat _phase;
+}
+
+static CGFloat C9Random(CGFloat low, CGFloat high) {
+    return low + (high - low) * ((CGFloat)arc4random_uniform(10000) / 10000.0);
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.userInteractionEnabled = NO;
-        NSArray<UIColor *> *colors = @[[UIColor colorWithRed:1.00 green:0.18 blue:0.47 alpha:0.75],
-                                       [UIColor colorWithRed:0.20 green:0.85 blue:0.95 alpha:0.75],
-                                       [UIColor colorWithRed:0.25 green:0.45 blue:1.00 alpha:0.75]];
-        NSMutableArray *waves = [NSMutableArray array];
+        NSArray<UIColor *> *colors = @[[UIColor colorWithRed:15 / 255.0 green:82 / 255.0 blue:169 / 255.0 alpha:1.0],
+                                       [UIColor colorWithRed:173 / 255.0 green:57 / 255.0 blue:76 / 255.0 alpha:1.0],
+                                       [UIColor colorWithRed:48 / 255.0 green:220 / 255.0 blue:155 / 255.0 alpha:1.0]];
+        NSMutableArray *shapes = [NSMutableArray array];
         for (UIColor *color in colors) {
-            CAShapeLayer *wave = [CAShapeLayer layer];
-            wave.fillColor = color.CGColor;
-            wave.strokeColor = [UIColor clearColor].CGColor;
-            wave.compositingFilter = @"screenBlendMode";
-            wave.shadowColor = color.CGColor;
-            wave.shadowOpacity = 0.9;
-            wave.shadowRadius = 6.0;
-            wave.shadowOffset = CGSizeZero;
-            [self.layer addSublayer:wave];
-            [waves addObject:wave];
+            CAShapeLayer *shape = [CAShapeLayer layer];
+            shape.fillColor = color.CGColor;
+            shape.strokeColor = [UIColor clearColor].CGColor;
+            shape.compositingFilter = @"plusL"; // additive: overlaps turn white
+            [self.layer addSublayer:shape];
+            [shapes addObject:shape];
         }
-        _waves = waves;
+        _shapes = shapes;
         _line = [CAShapeLayer layer];
-        _line.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.85].CGColor;
-        _line.fillColor = [UIColor clearColor].CGColor;
+        _line.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.7].CGColor;
         _line.lineWidth = 1.0;
+        _line.fillColor = [UIColor clearColor].CGColor;
         [self.layer addSublayer:_line];
+        for (NSInteger color = 0; color < 3; color++) {
+            for (NSInteger i = 0; i < kCurvesPerColor; i++) [self randomizeCurve:&_curves[color][i]];
+        }
     }
     return self;
+}
+
+- (void)randomizeCurve:(C9WaveCurve *)curve {
+    curve->offset = C9Random(-0.45, 0.45);
+    curve->width = C9Random(0.18, 0.38);
+    curve->amplitude = C9Random(0.35, 1.0);
+    curve->speed = C9Random(0.6, 1.4);
+    curve->frequency = C9Random(10.0, 18.0);
 }
 
 - (void)didMoveToWindow {
@@ -72,42 +95,44 @@ static void C9SiriReadSettings(void) {
     }
 }
 
-// A lens shaped blob centered at `center` (0..1) that bulges above and below the line.
-static UIBezierPath *C9WaveBlob(CGFloat width, CGFloat mid, CGFloat center, CGFloat spread, CGFloat height, CGFloat phase) {
-    UIBezierPath *path = [UIBezierPath bezierPath];
-    NSInteger steps = 60;
-    CGFloat start = MAX(0.0, center - spread), finish = MIN(1.0, center + spread);
-    for (NSInteger pass = 0; pass < 2; pass++) {
-        CGFloat sign = pass == 0 ? -1.0 : 1.0;
-        for (NSInteger i = 0; i <= steps; i++) {
-            CGFloat t = pass == 0 ? (CGFloat)i / steps : 1.0 - (CGFloat)i / steps;
-            CGFloat x = start + (finish - start) * t;
-            CGFloat local = (x - center) / spread;
-            CGFloat envelope = pow(cos(local * M_PI_2), 2.0);
-            CGFloat ripple = 0.75 + 0.25 * sin(local * 6.0 + phase);
-            CGPoint point = CGPointMake(x * width, mid + sign * height * envelope * ripple);
-            if (pass == 0 && i == 0) [path moveToPoint:point];
-            else [path addLineToPoint:point];
-        }
-    }
-    [path closePath];
-    return path;
-}
-
 - (void)step {
     if (self.hidden || self.window.hidden) return;
-    _phase += 0.08;
+    _phase += 0.06;
     CGFloat width = self.bounds.size.width, mid = self.bounds.size.height / 2.0;
+    NSInteger samples = 120;
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [_waves enumerateObjectsUsingBlock:^(CAShapeLayer *wave, NSUInteger index, BOOL *stop) {
-        CGFloat p = self->_phase * (0.6 + 0.25 * index) + index * 2.1;
-        CGFloat center = 0.5 + 0.22 * sin(p * 0.45);
-        CGFloat spread = 0.16 + 0.05 * sin(p * 0.8);
-        CGFloat height = mid * (0.55 + 0.35 * fabs(sin(p)));
-        wave.frame = self.bounds;
-        wave.path = C9WaveBlob(width, mid, center, spread, height, p).CGPath;
-    }];
+    for (NSInteger color = 0; color < 3; color++) {
+        UIBezierPath *path = [UIBezierPath bezierPath];
+        for (NSInteger i = 0; i < kCurvesPerColor; i++) {
+            C9WaveCurve *curve = &_curves[color][i];
+            // Each wave breathes; when it fades out it comes back somewhere else.
+            CGFloat breath = sin(_phase * curve->speed + color * 1.7 + i * 2.3);
+            if (breath < -0.98) [self randomizeCurve:curve];
+            CGFloat height = mid * 0.95 * curve->amplitude * fabs(breath);
+
+            NSMutableArray<NSValue *> *top = [NSMutableArray arrayWithCapacity:samples + 1];
+            for (NSInteger s = 0; s <= samples; s++) {
+                CGFloat x = -1.0 + 2.0 * s / samples;
+                CGFloat u = (x - curve->offset) / curve->width;
+                CGFloat envelope = exp(-u * u * 2.5);
+                CGFloat y = height * envelope * fabs(sin(curve->frequency * u * 0.25 - _phase * 3.0 * curve->speed));
+                [top addObject:[NSValue valueWithCGPoint:CGPointMake((x + 1.0) / 2.0 * width, mid - y)]];
+            }
+            // Upper edge left to right, mirrored lower edge right to left.
+            [path moveToPoint:top.firstObject.CGPointValue];
+            for (NSValue *value in top) [path addLineToPoint:value.CGPointValue];
+            for (NSValue *value in top.reverseObjectEnumerator) {
+                CGPoint p = value.CGPointValue;
+                [path addLineToPoint:CGPointMake(p.x, mid + (mid - p.y))];
+            }
+            [path closePath];
+        }
+        _shapes[color].frame = self.bounds;
+        _shapes[color].path = path.CGPath;
+        _shapes[color].opacity = 0.85;
+    }
     UIBezierPath *line = [UIBezierPath bezierPath];
     [line moveToPoint:CGPointMake(0, mid)];
     [line addLineToPoint:CGPointMake(width, mid)];
@@ -191,6 +216,33 @@ static void C9LayoutSiriBackdrop(UIWindow *window, BOOL justShown) {
     }
 }
 
+// The iOS 17 Siri orb. Siri's interface is drawn in its own process, so the
+// module also loads there; any view whose class name mentions an orb is hidden.
+static BOOL C9IsOrbView(UIView *view) {
+    static NSMutableDictionary<NSString *, NSNumber *> *cache;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    NSString *name = NSStringFromClass([view class]);
+    NSNumber *known = cache[name];
+    if (!known) {
+        known = @([name rangeOfString:@"Orb" options:0].location != NSNotFound && ![name containsString:@"Orbit"]);
+        cache[name] = known;
+    }
+    return known.boolValue;
+}
+
+%group C9SiriOrb
+%hook UIView
+- (void)didMoveToWindow {
+    %orig;
+    if (C9IsOrbView(self)) self.hidden = YES;
+}
+- (void)layoutSubviews {
+    %orig;
+    if (C9IsOrbView(self) && !self.hidden) self.hidden = YES;
+}
+%end
+%end
+
 %group C9Siri
 
 %hook UIWindow
@@ -208,7 +260,9 @@ static void C9LayoutSiriBackdrop(UIWindow *window, BOOL justShown) {
 %end
 
 %ctor {
-    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"siriEnabled", YES)) return;
+    if (!C9TweakEnabled() || !C9SettingBool(@"siriEnabled", YES)) return;
+    if (C9SettingBool(@"siriHideOrb", YES)) %init(C9SiriOrb);
+    if (!C9IsSpringBoard()) return;
     C9SiriReadSettings();
     %init(C9Siri);
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {

@@ -90,7 +90,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>iOS 9 showed your wallpaper, blurred, behind a call. The call screen cannot see the wallpaper, so pick the same picture here (for example your wallpaper from Photos). Without a picture, Blur shows a dark blur.</string>
+			<string>Blur shows your lock screen wallpaper blurred behind the call, like iOS 9. The wallpaper is picked up automatically each time the screen turns on. To use another picture instead, choose it here.</string>
 			<key>label</key>
 			<string>Background</string>
 		</dict>
@@ -124,7 +124,7 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>Choose Background Picture</string>
+			<string>Use Another Picture</string>
 		</dict>
 		<dict>
 			<key>action</key>
@@ -132,7 +132,7 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>Remove Picture</string>
+			<string>Use Wallpaper Again</string>
 		</dict>
 		<dict>
 			<key>cell</key>

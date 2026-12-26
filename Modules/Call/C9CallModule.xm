@@ -157,17 +157,22 @@ static void C9MoveCenter(UIView *view, CGPoint target, UIView *root, UILabel *ca
 static const void *kBackgroundKey = &kBackgroundKey;
 static NSString *const kCustomBackgroundFolder = @"/var/mobile/Library/classic9";
 
-static BOOL C9ContainsContent(UIView *view, NSInteger depth) {
-    if (!view || depth > 8) return NO;
-    if ([view isKindOfClass:[UILabel class]] || [view isKindOfClass:[UIControl class]]) return YES;
-    for (UIView *subview in view.subviews) if (C9ContainsContent(subview, depth + 1)) return YES;
+// Only views that are certainly a background are hidden. Containers are never
+// touched: while the call screen is being built they are still empty and would
+// otherwise be mistaken for backgrounds.
+static BOOL C9IsBackgroundView(UIView *view) {
+    if ([view isKindOfClass:[UIImageView class]] || [view isKindOfClass:[UIVisualEffectView class]]) return YES;
+    NSString *name = NSStringFromClass([view class]);
+    for (NSString *word in @[@"Background", @"Poster", @"Gradient", @"Backdrop", @"Wallpaper"]) {
+        if ([name containsString:word]) return YES;
+    }
     return NO;
 }
 
 static UIImage *C9CustomCallBackground(void) {
     // A picture chosen in Settings is stored in the preferences, which this
     // process can always read.
-    NSData *stored = C9SettingData(@"callBackgroundImage");
+    NSData *stored = C9SettingData(@"callBackgroundImage") ?: C9SettingData(@"callWallpaperImage");
     UIImage *storedImage = stored ? [UIImage imageWithData:stored] : nil;
     if (storedImage) return storedImage;
     for (NSString *name in @[@"call-background.jpg", @"call-background.jpeg", @"call-background.png"]) {
@@ -196,7 +201,7 @@ static void C9ApplyCallBackground(UIView *root) {
         [hidden removeAllObjects];
         return;
     }
-    NSData *picture = C9SettingData(@"callBackgroundImage");
+    NSData *picture = C9SettingData(@"callBackgroundImage") ?: C9SettingData(@"callWallpaperImage");
     NSInteger signature = backgroundMode * 1000003 + (NSInteger)picture.length;
     if (!backdrop || backdrop.tag != signature) {
         [backdrop removeFromSuperview];
@@ -225,13 +230,11 @@ static void C9ApplyCallBackground(UIView *root) {
     for (UIView *subview in root.subviews) {
         if (subview == backdrop) continue;
         BOOL fullScreen = subview.bounds.size.width >= full.width * 0.95 && subview.bounds.size.height >= full.height * 0.95;
-        if (fullScreen && !C9ContainsContent(subview, 0)) {
+        if (fullScreen && C9IsBackgroundView(subview)) {
             subview.alpha = 0.0;
             [hidden addObject:subview];
         }
     }
-    // The root itself often paints the gray.
-    root.backgroundColor = [UIColor clearColor];
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
     if (backdrop.superview != root) [root insertSubview:backdrop atIndex:0];

@@ -42,16 +42,6 @@
 		</dict>
 		<dict>
 			<key>c9Plist</key>
-			<string>Clock</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>detail</key>
-			<string>C9ListController</string>
-			<key>label</key>
-			<string>Clock</string>
-		</dict>
-		<dict>
-			<key>c9Plist</key>
 			<string>Passcode</string>
 			<key>cell</key>
 			<string>PSLinkCell</string>
@@ -131,22 +121,6 @@
 			<string>C9ListController</string>
 			<key>label</key>
 			<string>Volume HUD</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Home Screen</string>
-		</dict>
-		<dict>
-			<key>c9Plist</key>
-			<string>Search</string>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>detail</key>
-			<string>C9ListController</string>
-			<key>label</key>
-			<string>Search</string>
 		</dict>
 		<dict>
 			<key>cell</key>
