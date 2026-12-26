@@ -1,0 +1,11 @@
+Package: com.classic9.volume
+Name: classic9: Volume HUD
+Version: 2.4.0
+Architecture: iphoneos-arm64
+Description: The iOS 9 volume HUD in the middle of the screen. Part of classic9 for iOS 15-17.
+Maintainer: classic9
+Author: classic9
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)
+Conflicts: com.classic9, com.stu17x.slidetounlock17x, com.stu17x.slider, com.stu17x.notifications, com.stu17x.locksound
+Replaces: com.classic9, com.stu17x.slidetounlock17x, com.stu17x.slider, com.stu17x.notifications, com.stu17x.locksound

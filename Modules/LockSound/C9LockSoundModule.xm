@@ -1,9 +1,10 @@
-// Lock sound module: plays a custom sound when the device is locked with the side button.
-// The package ships no audio. Put any short .caf/.wav/.m4a file at
-//   /var/mobile/Library/classic9/lock.caf
-// (or lock.wav / lock.m4a). Without a file the stock sound plays.
+// Lock sound module: plays the iOS 9 lock sound when the device is locked with
+// the side button. The package ships a lock.caf; a file placed at
+//   /var/mobile/Library/classic9/lock.caf   (or lock.wav / lock.m4a)
+// takes its place.
 
 #import "C9Core.h"
+#import <rootless.h>
 #import <AudioToolbox/AudioServices.h>
 
 static NSString *const kSoundFolder = @"/var/mobile/Library/classic9";
@@ -16,7 +17,8 @@ static NSString *C9CustomSoundPath(void) {
         NSString *path = [kSoundFolder stringByAppendingPathComponent:name];
         if ([[NSFileManager defaultManager] fileExistsAtPath:path]) return path;
     }
-    return nil;
+    NSString *bundled = ROOT_PATH_NS(@"/Library/Application Support/classic9/lock.caf");
+    return [[NSFileManager defaultManager] fileExistsAtPath:bundled] ? bundled : nil;
 }
 
 // Returns the sound to play, reloading it if the file changed. 0 means "use stock".

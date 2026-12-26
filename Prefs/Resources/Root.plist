@@ -110,6 +110,32 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>System</string>
+		</dict>
+		<dict>
+			<key>c9Plist</key>
+			<string>Siri</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>C9ListController</string>
+			<key>label</key>
+			<string>Siri</string>
+		</dict>
+		<dict>
+			<key>c9Plist</key>
+			<string>Volume</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>C9ListController</string>
+			<key>label</key>
+			<string>Volume HUD</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>Home Screen</string>
 		</dict>
 		<dict>

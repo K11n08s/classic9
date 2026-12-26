@@ -1,6 +1,6 @@
 Package: com.classic9.passcode
 Name: classic9: Passcode
-Version: 2.3.0
+Version: 2.4.0
 Architecture: iphoneos-arm64
 Description: iOS 9 passcode keypad with thin ring keys. Part of classic9 for iOS 15-17.
 Maintainer: classic9

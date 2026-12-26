@@ -200,6 +200,15 @@ static void C9ScreenDumpCallback(CFNotificationCenterRef center, void *observer,
 
 #pragma mark - Process-wide observers
 
+static void C9OpenContactsCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SpringBoard *springBoard = (SpringBoard *)[UIApplication sharedApplication];
+        if ([springBoard respondsToSelector:@selector(launchApplicationWithIdentifier:suspended:)]) {
+            [springBoard launchApplicationWithIdentifier:@"com.apple.MobileAddressBook" suspended:NO];
+        }
+    });
+}
+
 static void C9SettingsChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     dispatch_async(dispatch_get_main_queue(), ^{ C9ReloadSettings(); });
 }
@@ -223,5 +232,6 @@ __attribute__((constructor)) static void C9CoreInit(void) {
     CFNotificationCenterAddObserver(darwin, NULL, C9SettingsChangedCallback, CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, CFNotificationSuspensionBehaviorCoalesce);
     CFNotificationCenterAddObserver(darwin, NULL, C9ScreenDumpCallback, CFSTR(C9_NOTIFY_SCREEN_DUMP), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     if (!C9IsSpringBoard()) return;
+    CFNotificationCenterAddObserver(darwin, NULL, C9OpenContactsCallback, CFSTR(C9_NOTIFY_OPEN_CONTACTS), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(darwin, NULL, C9RespringCallback, CFSTR(C9_NOTIFY_RESPRING), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }

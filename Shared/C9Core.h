@@ -21,6 +21,7 @@ extern NSString *const C9PrefsDomain;
 #define C9_NOTIFY_DEBUG_ARM       "com.classic9/debugArm"
 #define C9_NOTIFY_CALL_DUMP_ARM   "com.classic9/callDumpArm"
 #define C9_NOTIFY_SCREEN_DUMP     "com.classic9/screenDump"
+#define C9_NOTIFY_OPEN_CONTACTS   "com.classic9/openContacts"
 
 // Posted in-process (NSNotificationCenter) when settings were reloaded.
 extern NSString *const C9SettingsDidChangeNotification;

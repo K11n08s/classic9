@@ -14,6 +14,8 @@ Install everything at once, or only the modules you want.
 | `com.classic9.notifications` | Notifications |
 | `com.classic9.music` | Music Player |
 | `com.classic9.call` | Call screen |
+| `com.classic9.siri` | Full-screen Siri |
+| `com.classic9.volume` | Volume HUD |
 | `com.classic9.search` | Spotlight Search |
 | `com.classic9.locksound` | Lock Sound |
 
@@ -33,11 +35,14 @@ SlideToUnlock17x packages.
   transport buttons, volume and large artwork. Hides the stock player and the clock
   while music is loaded.
 - **Call** – iOS 9 in-call screen: name above the status line in a thin font, ring
-  buttons in the iOS 9 order in the middle of the screen and the End button alone at
-  the bottom. Buttons are recognized by their icons, so any language works.
+  buttons in the iOS 9 order (with Contacts back in the sixth place) in the middle of
+  the screen, the End button alone at the bottom and a dark blur behind. Buttons are
+  recognized by their icons, so any language works.
+- **Siri** – Siri covers the screen with a dark blur, a thin greeting and the iOS 9 wave.
+- **Volume HUD** – the iOS 9 volume box in the middle of the screen.
 - **Search** – Spotlight with the search field at the top instead of above the keyboard.
-- **Lock Sound** – plays your own sound on lock. The package contains no audio:
-  put a file at `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too).
+- **Lock Sound** – plays the iOS 9 lock sound. A file at
+  `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too) replaces it.
 
 Settings live in the Settings app. Turning a module on or off needs a respring.
 
@@ -53,8 +58,8 @@ build.sh           builds packages into dist/
 
 ## Building
 
-GitHub Actions builds all nine packages on macOS (needed for the arm64e ABI on
-A12 and newer). Download `classic9-debs` from the run's Artifacts.
+GitHub Actions builds every package on macOS (needed for the arm64e ABI on
+A12 and newer). Start it from the Actions tab (it does not run on every push) and download `classic9-debs` from the run's Artifacts.
 
 Locally on macOS with Theos and the iPhoneOS 16.5 SDK from theos/sdks:
 ```

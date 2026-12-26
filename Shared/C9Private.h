@@ -10,6 +10,7 @@
 
 @interface SpringBoard : UIApplication
 - (void)_relaunchSpringBoardNow;
+- (BOOL)launchApplicationWithIdentifier:(NSString *)identifier suspended:(BOOL)suspended;
 @end
 
 @interface SBLockScreenManager : NSObject
@@ -69,6 +70,15 @@
 @end
 
 @interface SBUIPasscodeLockNumberPad : UIView
+@end
+
+@interface SBElasticVolumeViewController : UIViewController
+@end
+
+@interface SBElasticHUDViewController : UIViewController
+@end
+
+@interface SBVolumeHUDViewController : UIViewController
 @end
 
 @interface SBPasscodeNumberPadButton : UIControl

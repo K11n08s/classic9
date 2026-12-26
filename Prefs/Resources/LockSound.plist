@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Put your own sound file at /var/mobile/Library/classic9/lock.caf (lock.wav and lock.m4a also work). Without a file the stock sound plays.</string>
+			<string>Plays the iOS 9 lock sound when the device locks. To use another sound, put it at /var/mobile/Library/classic9/lock.caf (lock.wav and lock.m4a also work).</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
@@ -22,7 +22,7 @@
 			<key>key</key>
 			<string>lockSound</string>
 			<key>label</key>
-			<string>Custom Lock Sound</string>
+			<string>iOS 9 Lock Sound</string>
 		</dict>
 	</array>
 	<key>title</key>

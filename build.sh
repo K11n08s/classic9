@@ -4,7 +4,7 @@
 #   ./build.sh slider          -> only the Slide to Unlock package
 set -e
 cd "$(dirname "$0")"
-PACKAGES="${*:-all slider clock passcode notifications music locksound call search}"
+PACKAGES="${*:-all slider clock passcode notifications music locksound call siri volume search}"
 mkdir -p dist
 
 value() { sed -n "s/^$1 = //p" "Packages/$2/package.mk"; }
@@ -31,12 +31,19 @@ for pkg in $PACKAGES; do
     printf '{ entry = { bundle = %s; cell = PSLinkCell; detail = C9RootListController; icon = icon.png; isController = 1; label = "%s"; %s }; }\n' \
         "$prefs" "$title" "$module_line" > "$entry_dir/$prefs.plist"
 
+    # Package-level files: the lock sound ships only where the module is included.
+    rm -rf layout
+    if sed -n "s/^C9_MODULES = //p" "Packages/$pkg/package.mk" | grep -qw LockSound; then
+        mkdir -p "layout/Library/Application Support/classic9"
+        cp Modules/LockSound/Resources/lock.caf "layout/Library/Application Support/classic9/lock.caf"
+    fi
+
     rm -rf build-debs
     make clean package FINALPACKAGE=1 C9_PACKAGE="$pkg"
     mv build-debs/*.deb dist/
 done
 
 rm -f ./*.plist control Prefs/Resources/Info.plist
-rm -rf Prefs/layout
+rm -rf Prefs/layout layout
 echo "==> Done:"
 ls -1 dist

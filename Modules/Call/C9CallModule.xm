@@ -14,6 +14,7 @@
 #import "C9Core.h"
 #import "C9RingButton.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 typedef NS_ENUM(NSInteger, C9CallRole) {
     C9CallRoleUnknown = 0,
@@ -29,14 +30,17 @@ typedef NS_ENUM(NSInteger, C9CallRole) {
 static BOOL classicButtons;
 static BOOL classicLayout;
 static BOOL nameFirst;
-static BOOL darkBackground;
+// 0 = keep the system background, 1 = iOS 9 blur, 2 = black.
+static NSInteger backgroundMode;
+static BOOL contactsButtonEnabled;
 static BOOL dumpArmed;
 
 static void C9CallReadSettings(void) {
     classicButtons = C9SettingBool(@"callRingButtons", YES);
     classicLayout = C9SettingBool(@"callClassicLayout", YES);
     nameFirst = C9SettingBool(@"callNameFirst", YES);
-    darkBackground = C9SettingBool(@"callDarkBackground", YES);
+    backgroundMode = (NSInteger)C9SettingDouble(@"callBackground", 1);
+    contactsButtonEnabled = C9SettingBool(@"callContactsButton", YES);
 }
 
 #pragma mark - Finding things
@@ -122,7 +126,21 @@ static CGPoint C9RestingCenter(UIView *view, UIView *root) {
     return [view.superview convertPoint:view.center toView:root];
 }
 
+// Buttons moved out of their container keep working: the root view checks them
+// first when a touch comes in (see the UIView hitTest hook below).
+static const void *kMovedViewsKey = &kMovedViewsKey;
+
+static NSHashTable<UIView *> *C9MovedViews(UIView *root) {
+    NSHashTable *views = objc_getAssociatedObject(root, kMovedViewsKey);
+    if (!views) {
+        views = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(root, kMovedViewsKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return views;
+}
+
 static void C9MoveCenter(UIView *view, CGPoint target, UIView *root, UILabel *caption) {
+    [C9MovedViews(root) addObject:view];
     view.transform = CGAffineTransformIdentity;
     caption.transform = CGAffineTransformIdentity;
     CGPoint resting = C9RestingCenter(view, root);
@@ -152,28 +170,45 @@ static UIImage *C9CustomCallBackground(void) {
     return nil;
 }
 
-// iOS 9 drew the call over a dark, blurred backdrop. The iOS 17 gray gradient
-// (or contact poster) is hidden and replaced with black, or with a blurred
-// custom image when one is provided.
+static const void *kHiddenBackgroundsKey = &kHiddenBackgroundsKey;
+
+// iOS 9 drew the call over a dark blur of whatever was behind it, so the
+// colors of the wallpaper or the app showed through. The iOS 17 gray gradient
+// (or contact poster) is hidden and replaced with that blur, or with black.
+// A picture at /var/mobile/Library/classic9/call-background.jpg is blurred instead.
 static void C9ApplyCallBackground(UIView *root) {
     UIView *backdrop = objc_getAssociatedObject(root, kBackgroundKey);
-    if (!darkBackground) {
+    NSHashTable<UIView *> *hidden = objc_getAssociatedObject(root, kHiddenBackgroundsKey);
+    if (!hidden) {
+        hidden = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(root, kHiddenBackgroundsKey, hidden, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (backgroundMode == 0) {
         [backdrop removeFromSuperview];
+        for (UIView *view in hidden) view.alpha = 1.0;
+        [hidden removeAllObjects];
         return;
     }
-    if (!backdrop) {
+    if (!backdrop || backdrop.tag != backgroundMode) {
+        [backdrop removeFromSuperview];
         backdrop = [[UIView alloc] init];
+        backdrop.tag = backgroundMode;
         backdrop.userInteractionEnabled = NO;
-        backdrop.backgroundColor = [UIColor blackColor];
-        UIImage *custom = C9CustomCallBackground();
-        if (custom) {
-            UIImageView *imageView = [[UIImageView alloc] initWithImage:custom];
-            imageView.contentMode = UIViewContentModeScaleAspectFill;
-            imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        if (backgroundMode == 2) {
+            backdrop.backgroundColor = [UIColor blackColor];
+        } else {
+            UIImage *custom = C9CustomCallBackground();
+            if (custom) {
+                UIImageView *imageView = [[UIImageView alloc] initWithImage:custom];
+                imageView.contentMode = UIViewContentModeScaleAspectFill;
+                imageView.clipsToBounds = YES;
+                [backdrop addSubview:imageView];
+            }
             UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
-            blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            [backdrop addSubview:imageView];
             [backdrop addSubview:blur];
+            UIView *tint = [[UIView alloc] init];
+            tint.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.25];
+            [backdrop addSubview:tint];
         }
         objc_setAssociatedObject(root, kBackgroundKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -181,11 +216,88 @@ static void C9ApplyCallBackground(UIView *root) {
     for (UIView *subview in root.subviews) {
         if (subview == backdrop) continue;
         BOOL fullScreen = subview.bounds.size.width >= full.width * 0.95 && subview.bounds.size.height >= full.height * 0.95;
-        if (fullScreen && !C9ContainsContent(subview, 0)) subview.alpha = 0.0;
+        if (fullScreen && !C9ContainsContent(subview, 0)) {
+            subview.alpha = 0.0;
+            [hidden addObject:subview];
+        }
     }
+    // The root itself often paints the gray.
+    root.backgroundColor = [UIColor clearColor];
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
     if (backdrop.superview != root) [root insertSubview:backdrop atIndex:0];
+}
+
+#pragma mark - Contacts button
+
+static const void *kContactsButtonKey = &kContactsButtonKey;
+
+// The name of the Contacts app in the device language ("Contacts", "Kisiler"...).
+static NSString *C9ContactsTitle(void) {
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    if ([proxyClass respondsToSelector:factory]) {
+        id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.MobileAddressBook");
+        NSString *name = [proxy respondsToSelector:@selector(localizedName)] ? [proxy performSelector:@selector(localizedName)] : nil;
+        if (name.length) return name;
+    }
+    return @"Contacts";
+}
+
+@interface C9ContactsTarget : NSObject
+@end
+
+@implementation C9ContactsTarget
+- (void)open {
+    // SpringBoard opens the app; the call keeps running in the status bar.
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR(C9_NOTIFY_OPEN_CONTACTS), NULL, NULL, YES);
+}
+@end
+
+static UILabel *C9CaptionInside(UIView *view, NSInteger depth) {
+    if (!view || depth > 6) return nil;
+    for (UIView *subview in view.subviews) {
+        if ([subview isKindOfClass:[UILabel class]] && [(UILabel *)subview text].length) return (UILabel *)subview;
+        UILabel *found = C9CaptionInside(subview, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// iOS 17 has no Contacts button; this recreates the iOS 9 one in the sixth slot.
+static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
+    UIButton *button = objc_getAssociatedObject(root, kContactsButtonKey);
+    if (button) return button;
+
+    CGFloat diameter = sample.bounds.size.width;
+    UILabel *sampleCaption = C9CaptionInside(sample, 0) ?: C9CaptionForButton(sample);
+    UIFont *captionFont = sampleCaption.font ?: [UIFont systemFontOfSize:15];
+
+    button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.frame = CGRectMake(0, 0, diameter, diameter + 30.0);
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:diameter * 0.36 weight:UIImageSymbolWeightRegular];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"person.crop.circle" withConfiguration:config]];
+    icon.tintColor = [UIColor whiteColor];
+    icon.center = CGPointMake(diameter / 2.0, diameter / 2.0);
+    icon.userInteractionEnabled = NO;
+    [button addSubview:icon];
+
+    UILabel *caption = [[UILabel alloc] initWithFrame:CGRectMake(-20.0, diameter + 6.0, diameter + 40.0, 22.0)];
+    caption.text = C9ContactsTitle();
+    caption.font = captionFont;
+    caption.textColor = [UIColor whiteColor];
+    caption.textAlignment = NSTextAlignmentCenter;
+    caption.userInteractionEnabled = NO;
+    [button addSubview:caption];
+
+    C9ContactsTarget *target = [[C9ContactsTarget alloc] init];
+    objc_setAssociatedObject(button, &kContactsButtonKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [button addTarget:target action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
+    C9ApplyRingStyle(button, diameter);
+    C9AddTouchHighlight(button);
+
+    objc_setAssociatedObject(root, kContactsButtonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return button;
 }
 
 #pragma mark - Styling
@@ -222,6 +334,18 @@ static void C9StyleCallScreen(UIView *root) {
             CGFloat rowTwo = rowOne + diameter + 42.0;
             NSArray<NSNumber *> *grid = @[@(C9CallRoleMute), @(C9CallRoleKeypad), @(C9CallRoleSpeaker),
                                           @(C9CallRoleAdd), @(C9CallRoleFaceTime), @(C9CallRoleContacts)];
+            UIControl *sample = buttons[@(C9CallRoleMute)] ?: buttons[@(C9CallRoleKeypad)] ?: buttons[@(C9CallRoleSpeaker)];
+            UIButton *contacts = objc_getAssociatedObject(root, kContactsButtonKey);
+            if (contactsButtonEnabled && !buttons[@(C9CallRoleContacts)] && sample) {
+                contacts = C9ContactsButton(root, sample);
+                if (contacts.superview != root) [root addSubview:contacts];
+                CGFloat x = width / 2.0 + column;
+                CGFloat y = rowTwo + (contacts.bounds.size.height - contacts.bounds.size.width) / 2.0;
+                contacts.center = CGPointMake(x, y);
+                contacts.hidden = sample.hidden || sample.alpha < 0.01 || sample.window == nil;
+            } else {
+                [contacts removeFromSuperview];
+            }
             for (NSUInteger i = 0; i < grid.count; i++) {
                 UIControl *button = buttons[grid[i]];
                 if (!button) continue;
@@ -302,6 +426,22 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
 }
 
 %group C9Call
+
+%hook UIView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    NSHashTable<UIView *> *moved = objc_getAssociatedObject(self, kMovedViewsKey);
+    if (moved.count) {
+        for (UIView *view in moved) {
+            if (view.hidden || view.alpha < 0.01 || !view.userInteractionEnabled || view.window != self.window) continue;
+            CGPoint local = [self convertPoint:point toView:view];
+            if (![view pointInside:local withEvent:event]) continue;
+            UIView *hit = [view hitTest:local withEvent:event];
+            if (hit) return hit;
+        }
+    }
+    return %orig;
+}
+%end
 
 %hook UIViewController
 - (void)viewDidLayoutSubviews {

@@ -27,8 +27,6 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Dark Background replaces the gray backdrop with black. To use a blurred picture instead, put it at /var/mobile/Library/classic9/call-background.jpg.</string>
 			<key>label</key>
 			<string>Appearance</string>
 		</dict>
@@ -84,9 +82,41 @@
 			<key>defaults</key>
 			<string>com.classic9.prefs</string>
 			<key>key</key>
-			<string>callDarkBackground</string>
+			<string>callContactsButton</string>
 			<key>label</key>
-			<string>Dark Background</string>
+			<string>Contacts Button</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Blur shows the wallpaper or app behind the call through a dark blur, like iOS 9. To blur a picture of your choice, put it at /var/mobile/Library/classic9/call-background.jpg.</string>
+			<key>label</key>
+			<string>Background</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSegmentCell</string>
+			<key>default</key>
+			<integer>1</integer>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>callBackground</string>
+			<key>validTitles</key>
+			<array>
+				<string>System</string>
+				<string>Blur</string>
+				<string>Black</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+			</array>
 		</dict>
 		<dict>
 			<key>cell</key>
