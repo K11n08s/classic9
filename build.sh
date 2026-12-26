@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the requested packages (default: all four) into ./dist.
+# Builds the requested packages (default: all of them) into ./dist.
 #   ./build.sh                 -> all-in-one + every single module
 #   ./build.sh slider          -> only the Slide to Unlock package
 set -e
@@ -31,9 +31,9 @@ for pkg in $PACKAGES; do
     printf '{ entry = { bundle = %s; cell = PSLinkCell; detail = C9RootListController; icon = icon.png; isController = 1; label = "%s"; %s }; }\n' \
         "$prefs" "$title" "$module_line" > "$entry_dir/$prefs.plist"
 
-    rm -rf packages
+    rm -rf build-debs
     make clean package FINALPACKAGE=1 C9_PACKAGE="$pkg"
-    mv packages/*.deb dist/
+    mv build-debs/*.deb dist/
 done
 
 rm -f ./*.plist control Prefs/Resources/Info.plist
