@@ -1,6 +1,6 @@
 Package: com.classic9.siri
 Name: classic9: Siri
-Version: 2.7.0
+Version: 2.7.2
 Architecture: iphoneos-arm64
 Description: Full-screen iOS 9 style Siri. Part of classic9 for iOS 15-17.
 Maintainer: classic9

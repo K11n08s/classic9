@@ -94,6 +94,34 @@
 			<key>label</key>
 			<string>Hide iOS 17 Orb</string>
 		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>siriClassicText</string>
+			<key>label</key>
+			<string>iOS 9 Text</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>siriTextAtTop</string>
+			<key>label</key>
+			<string>Text at the Top</string>
+		</dict>
 	</array>
 	<key>title</key>
 	<string>Siri</string>

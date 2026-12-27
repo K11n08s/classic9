@@ -85,11 +85,25 @@ void C9ApplyRingStyleWithLine(UIControl *button, CGFloat diameter, CGFloat lineW
     if (ring.superlayer != button.layer) [button.layer insertSublayer:ring atIndex:0];
 }
 
+void C9BringRingToFront(UIControl *button) {
+    CAShapeLayer *ring = objc_getAssociatedObject(button, kRingLayerKey);
+    if (!ring || !ring.superlayer) return;
+    ring.zPosition = 50.0;
+    if (ring.superlayer.sublayers.lastObject != ring) {
+        [ring removeFromSuperlayer];
+        [button.layer addSublayer:ring];
+    }
+}
+
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated) {
+    C9SetRingFilledAlpha(button, filled, 0.9, animated);
+}
+
+void C9SetRingFilledAlpha(UIControl *button, BOOL filled, CGFloat alpha, BOOL animated) {
     CAShapeLayer *ring = objc_getAssociatedObject(button, kRingLayerKey);
     if (!ring) return;
     UIColor *base = objc_getAssociatedObject(button, kFillColorKey) ?: [UIColor whiteColor];
-    UIColor *fill = filled ? [base colorWithAlphaComponent:0.9] : [UIColor clearColor];
+    UIColor *fill = filled ? [base colorWithAlphaComponent:alpha] : [UIColor clearColor];
     [CATransaction begin];
     [CATransaction setDisableActions:!animated];
     [CATransaction setAnimationDuration:animated ? 0.15 : 0.0];

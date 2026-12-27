@@ -68,6 +68,20 @@
 			<key>defaults</key>
 			<string>com.classic9.prefs</string>
 			<key>key</key>
+			<string>callClassicIcons</string>
+			<key>label</key>
+			<string>iOS 9 Icons</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
 			<string>callClassicLayout</string>
 			<key>label</key>
 			<string>iOS 9 Button Layout</string>
@@ -138,7 +152,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Saves the layout of the call screen to a text file for development.</string>
+			<string>Every call writes a short log to Documents/classic9-call-log.txt in the Files app.</string>
 			<key>label</key>
 			<string>Troubleshooting</string>
 		</dict>

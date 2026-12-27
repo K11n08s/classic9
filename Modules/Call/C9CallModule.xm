@@ -35,7 +35,37 @@ static const CGFloat kCallRingLine = 1.2;
 // 0 = keep the system background, 1 = iOS 9 blur, 2 = black.
 static NSInteger backgroundMode;
 static BOOL contactsButtonEnabled;
+static BOOL classicIcons;
 static BOOL dumpArmed;
+
+#pragma mark - Log
+
+// A short log of what the module did, so a call screen that does not show up
+// can be traced: /var/mobile/Documents/classic9-call-log.txt
+static NSString *const kCallLogPath = @"/var/mobile/Documents/classic9-call-log.txt";
+
+static void C9CallLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    static NSDateFormatter *formatter;
+    if (!formatter) {
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.dateFormat = @"HH:mm:ss.SSS";
+    }
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [formatter stringFromDate:[NSDate date]], message];
+    NSFileManager *files = [NSFileManager defaultManager];
+    NSDictionary *attributes = [files attributesOfItemAtPath:kCallLogPath error:nil];
+    if (!attributes || [attributes fileSize] > 128 * 1024) {
+        [line writeToFile:kCallLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:kCallLogPath];
+    [handle seekToEndOfFile];
+    [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [handle closeFile];
+}
 
 static void C9CallReadSettings(void) {
     classicButtons = C9SettingBool(@"callRingButtons", YES);
@@ -43,6 +73,7 @@ static void C9CallReadSettings(void) {
     nameFirst = C9SettingBool(@"callNameFirst", YES);
     backgroundMode = (NSInteger)C9SettingDouble(@"callBackground", 1);
     contactsButtonEnabled = C9SettingBool(@"callContactsButton", YES);
+    classicIcons = C9SettingBool(@"callClassicIcons", YES);
 }
 
 #pragma mark - Finding things
@@ -196,8 +227,8 @@ static void C9ApplyCallBackground(UIView *root) {
         backdrop = [[UIView alloc] init];
         backdrop.tag = signature;
         backdrop.userInteractionEnabled = NO;
-        backdrop.backgroundColor = [UIColor blackColor];
-        if (backgroundMode != 2) {
+        if (backgroundMode == 2) backdrop.backgroundColor = [UIColor blackColor];
+        else {
             UIImage *custom = C9CustomCallBackground();
             if (custom) {
                 UIImageView *imageView = [[UIImageView alloc] initWithImage:custom];
@@ -216,10 +247,17 @@ static void C9ApplyCallBackground(UIView *root) {
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
 
+    // Only a leading run of plain background views (an image, a blur, a
+    // gradient, a poster) with nothing inside may end up below the backdrop.
+    // Anything else, even an empty container, stays above it.
     NSUInteger index = 0;
     for (UIView *subview in root.subviews) {
         if (subview == backdrop) continue;
-        if (C9HoldsCallContent(subview, 0)) break;
+        NSString *name = NSStringFromClass([subview class]);
+        BOOL plain = [subview isKindOfClass:[UIImageView class]] || [subview isKindOfClass:[UIVisualEffectView class]] ||
+                     [name containsString:@"Background"] || [name containsString:@"Gradient"] || [name containsString:@"Poster"] ||
+                     [name containsString:@"Backdrop"] || [name containsString:@"Wallpaper"] || [name containsString:@"Material"];
+        if (!plain || C9HoldsCallContent(subview, 0)) break;
         index++;
     }
     if (backdrop.superview != root) [root insertSubview:backdrop atIndex:index];
@@ -343,11 +381,18 @@ static UIImageView *C9SymbolImageView(UIView *view, NSInteger depth) {
     return nil;
 }
 
+static const void *kIconSwapsKey = &kIconSwapsKey;
+
 static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     UIImageView *imageView = C9SymbolImageView(button, 0);
     NSString *current = C9SymbolName(imageView.image);
     NSString *symbol = C9ClassicSymbol(role, current ?: @"");
     if (!imageView || !symbol || [current isEqualToString:symbol]) return;
+    // If the system keeps putting its own icon back, stop after a few tries
+    // instead of fighting it on every layout pass.
+    NSInteger swaps = [objc_getAssociatedObject(imageView, kIconSwapsKey) integerValue];
+    if (swaps >= 3) return;
+    objc_setAssociatedObject(imageView, kIconSwapsKey, @(swaps + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightLight];
     UIImage *image = [UIImage systemImageNamed:symbol withConfiguration:config];
     if (image) imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
@@ -364,6 +409,12 @@ static void C9StyleCallScreen(UIView *root) {
     C9CollectCallButtons(root, 0, buttons);
     UIControl *end = buttons[@(C9CallRoleEnd)];
     if (buttons.count < 3 || !end) return; // not the in-call screen
+    static NSUInteger styled = 0;
+    if (styled++ < 5) {
+        NSMutableArray *roles = [NSMutableArray array];
+        for (NSNumber *role in buttons) [roles addObject:role];
+        C9CallLog(@"styling %@ (%.0fx%.0f), buttons %@", NSStringFromClass([root class]), width, height, [roles componentsJoinedByString:@","]);
+    }
     C9ApplyCallBackground(root);
 
     [UIView performWithoutAnimation:^{
@@ -371,7 +422,7 @@ static void C9StyleCallScreen(UIView *root) {
             for (NSNumber *role in buttons) {
                 if (role.integerValue == C9CallRoleEnd) continue;
                 UIControl *button = buttons[role];
-                C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
+                if (classicIcons) C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
                 // A thin, translucent ring picks up the color of the background like iOS 9.
                 C9ApplyRingStyleWithLine(button, button.bounds.size.width, kCallRingLine, [UIColor colorWithWhite:1.0 alpha:0.55]);
                 C9SetRingFilled(button, button.isSelected, NO);
@@ -482,6 +533,32 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
     dumpArmed = YES;
 }
 
+// Styling runs right after the layout pass, never inside it, and at most
+// about ten times a second per screen. Changes made while styling can cause
+// another layout pass; this keeps that from turning into a loop that freezes
+// the call screen.
+static const void *kStylePendingKey = &kStylePendingKey;
+static const void *kStyleTimeKey = &kStyleTimeKey;
+
+static void C9ScheduleCallStyling(UIView *root) {
+    if ([objc_getAssociatedObject(root, kStylePendingKey) boolValue]) return;
+    objc_setAssociatedObject(root, kStylePendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    double last = [objc_getAssociatedObject(root, kStyleTimeKey) doubleValue];
+    double wait = MAX(0.0, 0.1 - (CFAbsoluteTimeGetCurrent() - last));
+    __weak UIView *weakRoot = root;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *view = weakRoot;
+        if (!view) return;
+        objc_setAssociatedObject(view, kStylePendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(view, kStyleTimeKey, @(CFAbsoluteTimeGetCurrent()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        @try {
+            C9StyleCallScreen(view);
+        } @catch (NSException *exception) {
+            C9CallLog(@"styling failed: %@", exception);
+        }
+    });
+}
+
 %group C9Call
 
 %hook UIView
@@ -507,11 +584,7 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
     if (!([name hasPrefix:@"PH"] || [name hasPrefix:@"ICS"])) return;
     UIView *root = self.view;
     if (!root.window || root.bounds.size.width < root.window.bounds.size.width * 0.9) return;
-    @try {
-        C9StyleCallScreen(root);
-    } @catch (NSException *exception) {
-        NSLog(@"[classic9] call styling failed: %@", exception);
-    }
+    C9ScheduleCallStyling(root);
     if (dumpArmed) {
         dumpArmed = NO;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9WriteCallDump(root); });
@@ -524,6 +597,8 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
 %ctor {
     if (!C9IsInCallService() || !C9TweakEnabled() || !C9SettingBool(@"callEnabled", YES)) return;
     C9CallReadSettings();
+    C9CallLog(@"--- InCallService started, classic9 call module on (background %ld, layout %d, rings %d, icons %d)",
+              (long)backgroundMode, classicLayout, classicButtons, classicIcons);
     %init(C9Call);
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9CallReadSettings();

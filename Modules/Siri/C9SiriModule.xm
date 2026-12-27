@@ -280,6 +280,7 @@ static UIView *C9SiriBackdrop(UIWindow *window) {
 
     UILabel *prompt = [[UILabel alloc] init];
     prompt.tag = 1;
+    objc_setAssociatedObject(prompt, &kBackdropKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     prompt.numberOfLines = 0;
     prompt.textColor = [UIColor whiteColor];
     prompt.font = [UIFont systemFontOfSize:30 weight:UIFontWeightLight];
@@ -338,6 +339,152 @@ static BOOL C9IsOrbView(UIView *view) {
     return known.boolValue;
 }
 
+#pragma mark - iOS 9 text
+
+// iOS 17 shows what you said, and Siri's spoken answer, in small gray bubbles
+// at the bottom. iOS 9 wrote them straight onto the dark background in large
+// thin white text at the top of the screen. A bubble is a rounded view (or a
+// platter) holding exactly one label; snippets with several labels, such as
+// weather cards, are left alone.
+static BOOL textAtTop;
+static const void *kBubbleKey = &kBubbleKey;
+static const CGFloat kSiriTextSize = 28.0;
+
+static BOOL C9InSiriUI(UIView *view) {
+    UIWindow *window = view.window;
+    if (!window) return NO;
+    return !C9IsSpringBoard() || C9IsSiriWindow(window);
+}
+
+static NSInteger C9CountLabels(UIView *view, NSInteger depth, NSInteger limit) {
+    if (!view || depth > 7) return 0;
+    NSInteger count = ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length) ? 1 : 0;
+    for (UIView *subview in view.subviews) {
+        if (count >= limit) break;
+        count += C9CountLabels(subview, depth + 1, limit - count);
+    }
+    return count;
+}
+
+static BOOL C9LooksLikeBubble(UIView *view) {
+    if (view.layer.cornerRadius >= 12.0) return YES;
+    NSString *name = NSStringFromClass([view class]);
+    return [name containsString:@"Platter"] || [name containsString:@"Bubble"] || [name containsString:@"Pill"] ||
+           [name containsString:@"Material"] || [view isKindOfClass:[UIVisualEffectView class]];
+}
+
+static UIView *C9BubbleForLabel(UILabel *label) {
+    UIView *view = label.superview;
+    for (NSInteger level = 0; view && level < 5; level++, view = view.superview) {
+        if ([view isKindOfClass:[UIWindow class]]) return nil;
+        if (C9LooksLikeBubble(view)) {
+            // Take the outermost rounded view that still holds only this label.
+            UIView *outer = view;
+            while (outer.superview && ![outer.superview isKindOfClass:[UIWindow class]] &&
+                   C9LooksLikeBubble(outer.superview) && C9CountLabels(outer.superview, 0, 2) == 1) {
+                outer = outer.superview;
+            }
+            return C9CountLabels(outer, 0, 2) == 1 ? outer : nil;
+        }
+    }
+    return nil;
+}
+
+static void C9ClearBubble(UIView *view, NSInteger depth) {
+    if (!view || depth > 6) return;
+    view.backgroundColor = [UIColor clearColor];
+    view.layer.backgroundColor = [UIColor clearColor].CGColor;
+    view.layer.shadowOpacity = 0.0;
+    view.layer.borderWidth = 0.0;
+    for (UIView *subview in view.subviews) {
+        if ([subview isKindOfClass:[UILabel class]]) continue;
+        NSString *name = NSStringFromClass([subview class]);
+        BOOL material = [subview isKindOfClass:[UIVisualEffectView class]] || [name containsString:@"Material"] ||
+                        [name containsString:@"Backdrop"] || [name containsString:@"Background"];
+        // Only plain fills are hidden, never anything that holds the text.
+        if (material && C9CountLabels(subview, 0, 1) == 0) {
+            subview.alpha = 0.0;
+            continue;
+        }
+        C9ClearBubble(subview, depth + 1);
+    }
+}
+
+static void C9StyleSiriLabel(UILabel *label) {
+    UIFont *font = [UIFont systemFontOfSize:kSiriTextSize weight:UIFontWeightLight];
+    NSAttributedString *current = label.attributedText;
+    if (current.length) {
+        NSDictionary *attributes = [current attributesAtIndex:0 effectiveRange:NULL];
+        UIFont *now = attributes[NSFontAttributeName];
+        UIColor *color = attributes[NSForegroundColorAttributeName];
+        BOOL done = [now.fontName isEqualToString:font.fontName] && fabs(now.pointSize - kSiriTextSize) < 0.5 &&
+                    (!color || [color isEqual:[UIColor whiteColor]]);
+        if (!done) {
+            NSMutableAttributedString *text = [current mutableCopy];
+            NSRange all = NSMakeRange(0, text.length);
+            [text removeAttribute:NSForegroundColorAttributeName range:all];
+            [text addAttribute:NSFontAttributeName value:font range:all];
+            [text addAttribute:NSForegroundColorAttributeName value:[UIColor whiteColor] range:all];
+            label.attributedText = text;
+        }
+    }
+    if (label.numberOfLines != 0) label.numberOfLines = 0;
+    if (label.textAlignment != NSTextAlignmentLeft) label.textAlignment = NSTextAlignmentLeft;
+    if (label.lineBreakMode != NSLineBreakByWordWrapping) label.lineBreakMode = NSLineBreakByWordWrapping;
+}
+
+// Stacks the bubbles of a window at the top, in the order they appear.
+static void C9StackSiriText(UIWindow *window) {
+    if (!textAtTop || !window) return;
+    CGFloat screenHeight = UIScreen.mainScreen.bounds.size.height;
+    if (window.bounds.size.height < screenHeight * 0.9) return;
+    NSHashTable<UIView *> *bubbles = objc_getAssociatedObject(window, kBubbleKey);
+    NSMutableArray<UIView *> *live = [NSMutableArray array];
+    for (UIView *bubble in bubbles) {
+        if (bubble.window != window || bubble.hidden) continue;
+        bubble.transform = CGAffineTransformIdentity;
+        [live addObject:bubble];
+    }
+    [live sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGFloat ya = [a.superview convertRect:a.frame toView:nil].origin.y;
+        CGFloat yb = [b.superview convertRect:b.frame toView:nil].origin.y;
+        return ya < yb ? NSOrderedAscending : (ya > yb ? NSOrderedDescending : NSOrderedSame);
+    }];
+    CGFloat top = window.safeAreaInsets.top + 60.0;
+    for (UIView *bubble in live) {
+        CGRect frame = [bubble.superview convertRect:bubble.frame toView:nil];
+        bubble.transform = CGAffineTransformMakeTranslation(0.0, top - frame.origin.y);
+        top += frame.size.height + 14.0;
+    }
+}
+
+static void C9SiriLabelLaidOut(UILabel *label) {
+    if (!label.text.length || !C9InSiriUI(label)) return;
+    if (objc_getAssociatedObject(label, &kBackdropKey)) return; // our own greeting
+    UIView *bubble = C9BubbleForLabel(label);
+    if (!bubble) return;
+    C9StyleSiriLabel(label);
+    C9ClearBubble(bubble, 0);
+    UIWindow *window = label.window;
+    NSHashTable *bubbles = objc_getAssociatedObject(window, kBubbleKey);
+    if (!bubbles) {
+        bubbles = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(window, kBubbleKey, bubbles, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [bubbles addObject:bubble];
+    // After the layout pass, so the bubble has its final size.
+    dispatch_async(dispatch_get_main_queue(), ^{ C9StackSiriText(window); });
+}
+
+%group C9SiriText
+%hook UILabel
+- (void)layoutSubviews {
+    %orig;
+    C9SiriLabelLaidOut(self);
+}
+%end
+%end
+
 %group C9SiriOrb
 %hook UIView
 - (void)didMoveToWindow {
@@ -373,6 +520,8 @@ static BOOL C9IsOrbView(UIView *view) {
 %ctor {
     if (!C9TweakEnabled() || !C9SettingBool(@"siriEnabled", YES)) return;
     if (C9SettingBool(@"siriHideOrb", YES)) %init(C9SiriOrb);
+    textAtTop = C9SettingBool(@"siriTextAtTop", YES);
+    if (C9SettingBool(@"siriClassicText", YES)) %init(C9SiriText);
     // Siri frameworks may load late, so look again after a while.
     C9FindLevelMethods();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9FindLevelMethods(); });

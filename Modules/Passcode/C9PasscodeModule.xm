@@ -25,7 +25,15 @@ static void C9StyleKey(UIControl *key) {
     if (diameter < 40.0) return; // not laid out yet
     circle.hidden = YES;
     C9ApplyRingStyleWithLine(key, diameter, kRingLine, [UIColor colorWithWhite:1.0 alpha:0.9]);
-    C9AddTouchHighlight(key);
+    // The key's own views cover anything drawn below them, so the ring goes on top.
+    C9BringRingToFront(key);
+}
+
+// The keypad does not send the usual button events: it tracks touches itself
+// and only marks the key as highlighted. The ring follows that state. The fill
+// is translucent, as on iOS 9, so the white digit stays readable.
+static void C9KeyHighlightChanged(UIControl *key, BOOL highlighted) {
+    C9SetRingFilledAlpha(key, highlighted, 0.3, !highlighted);
 }
 
 %group C9Passcode
@@ -34,6 +42,33 @@ static void C9StyleKey(UIControl *key) {
 - (void)layoutSubviews {
     %orig;
     C9StyleKey((UIControl *)self);
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    %orig;
+    C9KeyHighlightChanged((UIControl *)self, highlighted);
+}
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    %orig;
+    C9KeyHighlightChanged((UIControl *)self, YES);
+}
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    %orig;
+    C9KeyHighlightChanged((UIControl *)self, NO);
+}
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    %orig;
+    C9KeyHighlightChanged((UIControl *)self, NO);
+}
+%end
+
+// The keypad itself handles the touches on iOS 17 and highlights the key under
+// the finger; the key's own touch methods may never run.
+%hook TPNumberPadButton
+- (void)setHighlighted:(BOOL)highlighted {
+    %orig;
+    if ([NSStringFromClass([self class]) isEqualToString:@"SBPasscodeNumberPadButton"]) {
+        C9KeyHighlightChanged((UIControl *)self, highlighted);
+    }
 }
 %end
 

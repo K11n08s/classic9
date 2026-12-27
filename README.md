@@ -35,7 +35,8 @@ SlideToUnlock17x packages.
   recognized by their icons, so any language works.
 - **Siri** – Siri covers the screen with a dark blur, a thin greeting and the
   blue, red and green iOS 9 waveform, which moves with your voice. The iOS 17 orb
-  is hidden. Siri's own answers and your words stay on top of it.
+  is hidden. What you say and Siri's answers are written at the top in large thin
+  white text, without the iOS 17 bubbles.
 - **Volume HUD** – the iOS 9 volume box in the middle of the screen.
 - **Lock Sound** – plays the iOS 9 lock sound. A file at
   `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too) replaces it.

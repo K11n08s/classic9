@@ -18,6 +18,11 @@ void C9ApplyRingStyle(UIControl *button, CGFloat diameter);
 void C9ApplyRingStyleWithLine(UIControl *button, CGFloat diameter, CGFloat lineWidth, UIColor *color);
 
 // Fills the ring (YES) or leaves only the outline (NO).
+// Draws the ring above the button's own subviews instead of below them.
+void C9BringRingToFront(UIControl *button);
+
+// Same, with the fill opacity of your choice.
+void C9SetRingFilledAlpha(UIControl *button, BOOL filled, CGFloat alpha, BOOL animated);
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated);
 
 // Fills the ring while the finger is down, like the iOS 9 keypad.
