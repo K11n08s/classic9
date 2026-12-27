@@ -1,4 +1,5 @@
 #import "C9Core.h"
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <AudioToolbox/AudioServices.h>
 
@@ -289,6 +290,31 @@ static void C9DisplayChangedForWallpaper(CFNotificationCenterRef center, void *o
 
 #pragma mark - Process-wide observers
 
+// Copies the call log and layout from InCallService's temporary folder into
+// Documents, where the Files app shows them.
+static void C9CopyCallFiles(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+        SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
+        if (![proxyClass respondsToSelector:factory]) return;
+        id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.InCallService");
+        NSURL *container = [proxy respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [proxy valueForKey:@"dataContainerURL"] : nil;
+        NSMutableArray<NSString *> *folders = [NSMutableArray array];
+        if (container.path) [folders addObject:[container.path stringByAppendingPathComponent:@"tmp"]];
+        [folders addObject:@"/var/mobile/tmp"];
+        [folders addObject:@"/tmp"];
+        for (NSString *file in @[@"classic9-call-log.txt", @"classic9-call-layout.txt"]) {
+            for (NSString *folder in folders) {
+                NSString *source = [folder stringByAppendingPathComponent:file];
+                NSString *text = [NSString stringWithContentsOfFile:source encoding:NSUTF8StringEncoding error:nil];
+                if (!text) continue;
+                [text writeToFile:[@"/var/mobile/Documents" stringByAppendingPathComponent:file] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                break;
+            }
+        }
+    });
+}
+
 static void C9OpenContactsCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     dispatch_async(dispatch_get_main_queue(), ^{
         SpringBoard *springBoard = (SpringBoard *)[UIApplication sharedApplication];
@@ -326,6 +352,7 @@ __attribute__((constructor)) static void C9CoreInit(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         C9DisplayChangedForWallpaper(NULL, NULL, NULL, NULL, NULL);
     });
+    CFNotificationCenterAddObserver(darwin, NULL, C9CopyCallFiles, CFSTR("com.classic9/callFiles"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(darwin, NULL, C9OpenContactsCallback, CFSTR(C9_NOTIFY_OPEN_CONTACTS), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(darwin, NULL, C9RespringCallback, CFSTR(C9_NOTIFY_RESPRING), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }

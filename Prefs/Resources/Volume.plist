@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Shows the iOS 9 volume box in the middle of the screen instead of the slider by the buttons. Needs a respring.</string>
+			<string>Shows the iOS 9 volume box in the middle of the screen instead of the slider by the buttons. Turning it off brings the stock slider back right away.</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>

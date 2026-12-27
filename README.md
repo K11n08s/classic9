@@ -24,7 +24,6 @@ SlideToUnlock17x packages.
 
 - **Slide to Unlock** – iOS 9 label with glint, scaled to the screen. Swipe right anywhere on the lock screen to unlock; the label follows your finger.
 - **Passcode** – thin ring keys that fill while touched, like the iOS 9 keypad.
-  Experimental, off by default.
 - **Music Player** – iOS 9 style lock screen player: progress, title, artist,
   transport buttons, volume and large artwork. Hides the stock player and the clock
   while music is loaded.

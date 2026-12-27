@@ -16,13 +16,16 @@ static NSString *ringerTitle;
 static NSString *silentTitle;
 static BOOL showTitle;
 static BOOL ringerSwitchHUD;
+static BOOL hudOn;
 
 static void C9VolumeReadSettings(void) {
     volumeTitle = C9SettingString(@"volumeTitle", @"Volume");
     ringerTitle = C9SettingString(@"ringerTitle", @"Ringer");
     silentTitle = C9SettingString(@"silentTitle", @"Silent");
     showTitle = C9SettingBool(@"volumeShowTitle", YES);
-    ringerSwitchHUD = C9SettingBool(@"volumeRingerSwitch", YES);
+    // Read on every settings change, so the switch works without a respring.
+    hudOn = C9TweakEnabled() && C9SettingBool(@"volumeEnabled", YES);
+    ringerSwitchHUD = hudOn && C9SettingBool(@"volumeRingerSwitch", YES);
 }
 
 @interface AVSystemController : NSObject
@@ -220,6 +223,7 @@ static void C9ShowCurrentVolume(BOOL userAction) {
 static CFAbsoluteTime lastShown = 0;
 
 static void C9VolumeDidChange(BOOL userAction) {
+    if (!hudOn) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (userAction) lastUserAction = now;
     if (now - lastShown < 0.03 && !userAction) return;
@@ -240,6 +244,14 @@ static void C9VolumeChanged(NSNotification *note) {
 #pragma mark - Stock HUD
 
 static void C9HideStockHUD(UIViewController *controller) {
+    if (!hudOn) {
+        // Module switched off: let the stock HUD show again.
+        if (controller.view.hidden) {
+            controller.view.hidden = NO;
+            controller.view.alpha = 1.0;
+        }
+        return;
+    }
     controller.view.alpha = 0.0;
     controller.view.hidden = YES;
     C9VolumeDidChange(NO);
@@ -321,7 +333,7 @@ static void C9HideStockHUD(UIViewController *controller) {
 %end
 
 %ctor {
-    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"volumeEnabled", YES)) return;
+    if (!C9IsSpringBoard()) return;
     C9VolumeReadSettings();
     %init(C9Volume);
 

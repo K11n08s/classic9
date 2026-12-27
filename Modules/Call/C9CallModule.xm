@@ -45,6 +45,20 @@ static BOOL dumpArmed;
 // can be traced: /var/mobile/Documents/classic9-call-log.txt
 static NSString *const kCallLogPath = @"/var/mobile/Documents/classic9-call-log.txt";
 
+// InCallService may not be allowed to write to Documents. Every file is then
+// also written to its own temporary folder and SpringBoard copies it over.
+static void C9CallFilesChanged(void) {
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.classic9/callFiles"), NULL, NULL, YES);
+}
+
+static void C9WriteCallFile(NSString *text, NSString *path) {
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [text writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:path.lastPathComponent] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    C9CallFilesChanged();
+}
+
+static NSMutableString *callLogText;
+
 static void C9CallLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
@@ -56,16 +70,10 @@ static void C9CallLog(NSString *format, ...) {
         formatter.dateFormat = @"HH:mm:ss.SSS";
     }
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [formatter stringFromDate:[NSDate date]], message];
-    NSFileManager *files = [NSFileManager defaultManager];
-    NSDictionary *attributes = [files attributesOfItemAtPath:kCallLogPath error:nil];
-    if (!attributes || [attributes fileSize] > 128 * 1024) {
-        [line writeToFile:kCallLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        return;
-    }
-    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:kCallLogPath];
-    [handle seekToEndOfFile];
-    [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-    [handle closeFile];
+    if (!callLogText) callLogText = [NSMutableString string];
+    if (callLogText.length > 64 * 1024) [callLogText deleteCharactersInRange:NSMakeRange(0, 32 * 1024)];
+    [callLogText appendString:line];
+    C9WriteCallFile(callLogText, kCallLogPath);
 }
 
 static void C9CallReadSettings(void) {
@@ -118,10 +126,14 @@ static C9CallRole C9RoleForButton(UIControl *button) {
     return C9CallRoleUnknown;
 }
 
+// Marks the Contacts button made by classic9. It must not be taken for a system
+// button: that removed it on every other pass, so it flickered.
+static const void *kOwnButtonKey = &kOwnButtonKey;
+
 // Round call buttons: controls at least 56 pt wide whose circle is their width.
 static void C9CollectCallButtons(UIView *view, NSInteger depth, NSMutableDictionary<NSNumber *, UIControl *> *buttons) {
     if (!view || depth > 24) return;
-    if ([view isKindOfClass:[UIControl class]] && !view.hidden) {
+    if ([view isKindOfClass:[UIControl class]] && !view.hidden && !objc_getAssociatedObject(view, &kOwnButtonKey)) {
         CGSize size = view.bounds.size;
         if (size.width >= 56.0 && size.width <= 120.0 && size.height >= size.width - 4.0 && size.height <= size.width * 1.8) {
             C9CallRole role = C9RoleForButton((UIControl *)view);
@@ -212,6 +224,27 @@ static UIImage *C9CustomCallBackground(void) {
     return nil;
 }
 
+static BOOL C9IsPlainBackground(UIView *view) {
+    NSString *name = NSStringFromClass([view class]);
+    return [view isKindOfClass:[UIImageView class]] || [view isKindOfClass:[UIVisualEffectView class]] ||
+           [name containsString:@"Background"] || [name containsString:@"Gradient"] || [name containsString:@"Poster"] ||
+           [name containsString:@"Backdrop"] || [name containsString:@"Wallpaper"] || [name containsString:@"Material"];
+}
+
+static UIView *C9BackdropHost(UIView *view, CGSize full, NSInteger depth, UIView *backdrop) {
+    if (depth >= 4) return view;
+    UIView *first = nil;
+    for (UIView *subview in view.subviews) {
+        if (subview == backdrop || subview.hidden) continue;
+        first = subview;
+        break;
+    }
+    if (!first || C9IsPlainBackground(first)) return view;
+    BOOL fullScreen = first.bounds.size.width >= full.width * 0.95 && first.bounds.size.height >= full.height * 0.95;
+    if (!fullScreen || !C9HoldsCallContent(first, 0)) return view;
+    return C9BackdropHost(first, full, depth + 1, backdrop);
+}
+
 // iOS 9 drew the call over a dark blur of the wallpaper. The backdrop is put
 // right under the lowest view that holds call content, so the iOS 17 gray
 // gradient or poster below it is covered, while nothing of the system is hidden
@@ -246,6 +279,12 @@ static void C9ApplyCallBackground(UIView *root) {
         }
         objc_setAssociatedObject(root, kBackgroundKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    // The gray gradient often sits a level or two down, inside full-screen
+    // containers, not in the root itself. Go down while the first view is
+    // such a container, so the backdrop ends up just above that gradient.
+    UIView *host = C9BackdropHost(root, root.bounds.size, 0, backdrop);
+    if (backdrop.superview && backdrop.superview != host) [backdrop removeFromSuperview];
+    root = host;
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
 
@@ -255,11 +294,7 @@ static void C9ApplyCallBackground(UIView *root) {
     NSUInteger index = 0;
     for (UIView *subview in root.subviews) {
         if (subview == backdrop) continue;
-        NSString *name = NSStringFromClass([subview class]);
-        BOOL plain = [subview isKindOfClass:[UIImageView class]] || [subview isKindOfClass:[UIVisualEffectView class]] ||
-                     [name containsString:@"Background"] || [name containsString:@"Gradient"] || [name containsString:@"Poster"] ||
-                     [name containsString:@"Backdrop"] || [name containsString:@"Wallpaper"] || [name containsString:@"Material"];
-        if (!plain || C9HoldsCallContent(subview, 0)) break;
+        if (!C9IsPlainBackground(subview) || C9HoldsCallContent(subview, 0)) break;
         index++;
     }
     if (backdrop.superview != root) [root insertSubview:backdrop atIndex:index];
@@ -315,6 +350,7 @@ static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
     UIFont *captionFont = sampleCaption.font ?: [UIFont systemFontOfSize:15];
 
     button = [UIButton buttonWithType:UIButtonTypeCustom];
+    objc_setAssociatedObject(button, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     button.frame = CGRectMake(0, 0, diameter, diameter + 30.0);
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightLight];
     UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"person.fill" withConfiguration:config]];
@@ -410,6 +446,47 @@ static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     if (image) imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
 
+// The first levels of the call screen, for the log.
+static NSString *C9OutlineTree(UIView *view, NSInteger depth) {
+    NSMutableString *out = [NSMutableString string];
+    CGRect f = view.frame;
+    [out appendFormat:@"%*s%@ (%.0f,%.0f,%.0f,%.0f)%@%@ layer=%@\n", (int)(depth * 2), "", NSStringFromClass([view class]),
+        f.origin.x, f.origin.y, f.size.width, f.size.height, view.hidden ? @" hidden" : @"",
+        view.backgroundColor ? @" bg" : @"", NSStringFromClass([view.layer class])];
+    if (depth < 5) for (UIView *subview in view.subviews) [out appendString:C9OutlineTree(subview, depth + 1)];
+    return out;
+}
+
+#pragma mark - Ring buttons
+
+// The iOS 17 call buttons are frosted discs. Everything between the button and
+// its icon is made see-through: blurs lose their effect, plain fills and
+// backdrop layers are hidden, and views next to that path that hold neither
+// the icon nor a caption are hidden. Only the icon and caption are left, for
+// the thin ring to go around.
+static void C9ClearButtonDisc(UIControl *button) {
+    UIImageView *glyph = C9SymbolImageView(button, 0);
+    if (!glyph) return;
+    for (UIView *v = glyph; v && v != button.superview; v = v.superview) {
+        if (v != glyph) {
+            v.backgroundColor = [UIColor clearColor];
+            v.layer.backgroundColor = [UIColor clearColor].CGColor;
+            v.layer.shadowOpacity = 0.0;
+            if ([v isKindOfClass:[UIVisualEffectView class]] && ((UIVisualEffectView *)v).effect) ((UIVisualEffectView *)v).effect = nil;
+            for (CALayer *layer in v.layer.sublayers) {
+                if ([layer.delegate isKindOfClass:[UIView class]] || layer.zPosition >= 50.0) continue; // views, and our ring
+                if ([NSStringFromClass([layer class]) containsString:@"Backdrop"] || layer.backgroundColor) layer.hidden = YES;
+            }
+        }
+        if (v == button) break;
+        for (UIView *sibling in v.superview.subviews) {
+            if (sibling == v || [sibling isKindOfClass:[UILabel class]]) continue;
+            if (C9SymbolImageView(sibling, 0) || C9CaptionInside(sibling, 0)) continue;
+            if (sibling.alpha > 0.0) sibling.alpha = 0.0;
+        }
+    }
+}
+
 #pragma mark - Styling
 
 static void C9StyleCallScreen(UIView *root) {
@@ -426,6 +503,7 @@ static void C9StyleCallScreen(UIView *root) {
         NSMutableArray *roles = [NSMutableArray array];
         for (NSNumber *role in buttons) [roles addObject:role];
         C9CallLog(@"styling %@ (%.0fx%.0f), buttons %@", NSStringFromClass([root class]), width, height, [roles componentsJoinedByString:@","]);
+        if (styled == 1) C9CallLog(@"top of the call screen:\n%@", C9OutlineTree(root, 0));
     }
     C9ApplyCallBackground(root);
 
@@ -437,6 +515,11 @@ static void C9StyleCallScreen(UIView *root) {
                 if (classicIcons) C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
                 // A thin, translucent ring picks up the color of the background like iOS 9.
                 C9ApplyRingStyleWithLine(button, button.bounds.size.width, kCallRingLine, [UIColor colorWithWhite:1.0 alpha:0.55]);
+                C9ClearButtonDisc(button);
+                // The ring is drawn above the button's views so nothing covers
+                // it; when the button is on it moves below them and fills white.
+                if (!button.isSelected) C9BringRingToFront(button);
+                else C9SendRingToBack(button);
                 C9SetRingFilled(button, button.isSelected, NO);
                 // Active buttons are white with a dark icon on iOS 9.
                 UIColor *tint = button.isSelected ? [UIColor blackColor] : [UIColor whiteColor];
@@ -538,7 +621,7 @@ static void C9WriteCallDump(UIView *root) {
     NSMutableString *out = [NSMutableString string];
     [out appendFormat:@"classic9 call layout dump\niOS %@\n%@\n\n", UIDevice.currentDevice.systemVersion, [NSDate date]];
     C9DumpCallTree(root.window ?: root, 0, out);
-    [out writeToFile:kCallDumpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    C9WriteCallFile(out, kCallDumpPath);
 }
 
 static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {

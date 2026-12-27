@@ -95,6 +95,16 @@ void C9BringRingToFront(UIControl *button) {
     }
 }
 
+void C9SendRingToBack(UIControl *button) {
+    CAShapeLayer *ring = objc_getAssociatedObject(button, kRingLayerKey);
+    if (!ring || !ring.superlayer) return;
+    ring.zPosition = 0.0;
+    if (ring.superlayer.sublayers.firstObject != ring) {
+        [ring removeFromSuperlayer];
+        [button.layer insertSublayer:ring atIndex:0];
+    }
+}
+
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated) {
     C9SetRingFilledAlpha(button, filled, 0.9, animated);
 }

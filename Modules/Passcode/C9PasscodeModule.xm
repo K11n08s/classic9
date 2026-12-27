@@ -92,6 +92,6 @@ static void C9KeyHighlightChanged(UIControl *key, BOOL highlighted) {
 %end
 
 %ctor {
-    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"passcodeEnabled", NO)) return;
+    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"passcodeEnabled", YES)) return;
     %init(C9Passcode);
 }

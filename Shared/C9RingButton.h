@@ -20,6 +20,8 @@ void C9ApplyRingStyleWithLine(UIControl *button, CGFloat diameter, CGFloat lineW
 // Fills the ring (YES) or leaves only the outline (NO).
 // Draws the ring above the button's own subviews instead of below them.
 void C9BringRingToFront(UIControl *button);
+// Back below the button's own subviews.
+void C9SendRingToBack(UIControl *button);
 
 // Same, with the fill opacity of your choice.
 void C9SetRingFilledAlpha(UIControl *button, BOOL filled, CGFloat alpha, BOOL animated);
