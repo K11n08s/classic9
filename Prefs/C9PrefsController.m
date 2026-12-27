@@ -151,6 +151,9 @@ static UIColor *C9Color(NSString *hex) {
     C9Post("com.classic9/respring");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         pid_t pid;
+        // The call screen runs in its own process, which a respring does not restart.
+        const char *calls[] = {"killall", "-9", "InCallService", NULL};
+        posix_spawn(&pid, ROOT_PATH("/usr/bin/killall"), NULL, NULL, (char *const *)calls, NULL);
         const char *args[] = {"killall", "-9", "SpringBoard", NULL};
         posix_spawn(&pid, ROOT_PATH("/usr/bin/killall"), NULL, NULL, (char *const *)args, NULL);
     });

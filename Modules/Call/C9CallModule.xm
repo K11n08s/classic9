@@ -36,6 +36,7 @@ static const CGFloat kCallRingLine = 1.2;
 static NSInteger backgroundMode;
 static BOOL contactsButtonEnabled;
 static BOOL classicIcons;
+static BOOL moduleOn;
 static BOOL dumpArmed;
 
 #pragma mark - Log
@@ -74,6 +75,7 @@ static void C9CallReadSettings(void) {
     backgroundMode = (NSInteger)C9SettingDouble(@"callBackground", 1);
     contactsButtonEnabled = C9SettingBool(@"callContactsButton", YES);
     classicIcons = C9SettingBool(@"callClassicIcons", YES);
+    moduleOn = C9TweakEnabled() && C9SettingBool(@"callEnabled", YES);
 }
 
 #pragma mark - Finding things
@@ -118,7 +120,7 @@ static C9CallRole C9RoleForButton(UIControl *button) {
 
 // Round call buttons: controls at least 56 pt wide whose circle is their width.
 static void C9CollectCallButtons(UIView *view, NSInteger depth, NSMutableDictionary<NSNumber *, UIControl *> *buttons) {
-    if (!view || depth > 16) return;
+    if (!view || depth > 24) return;
     if ([view isKindOfClass:[UIControl class]] && !view.hidden) {
         CGSize size = view.bounds.size;
         if (size.width >= 56.0 && size.width <= 120.0 && size.height >= size.width - 4.0 && size.height <= size.width * 1.8) {
@@ -339,6 +341,16 @@ static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
     return button;
 }
 
+// A view is visible only if neither it nor any view above it (up to root) is
+// hidden or transparent. The keypad hides the buttons through a container.
+static BOOL C9EffectivelyVisible(UIView *view, UIView *root) {
+    if (!view.window) return NO;
+    for (UIView *v = view; v && v != root.superview; v = v.superview) {
+        if (v.hidden || v.alpha < 0.05) return NO;
+    }
+    return YES;
+}
+
 #pragma mark - Name and status
 
 // Moves a label so its text starts at `left` and its top sits at `top`
@@ -447,7 +459,7 @@ static void C9StyleCallScreen(UIView *root) {
                 CGFloat x = width / 2.0 + column;
                 CGFloat y = rowTwo + (contacts.bounds.size.height - contacts.bounds.size.width) / 2.0;
                 contacts.center = CGPointMake(x, y);
-                contacts.hidden = sample.hidden || sample.alpha < 0.01 || sample.window == nil;
+                contacts.hidden = !C9EffectivelyVisible(sample, root);
             } else {
                 [contacts removeFromSuperview];
             }
@@ -537,10 +549,27 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
 // about ten times a second per screen. Changes made while styling can cause
 // another layout pass; this keeps that from turning into a loop that freezes
 // the call screen.
+static NSHashTable<UIView *> *styledRoots;
+
+// Puts everything back as the system had it.
+static void C9RestoreCallScreen(UIView *root) {
+    [objc_getAssociatedObject(root, kBackgroundKey) removeFromSuperview];
+    objc_setAssociatedObject(root, kBackgroundKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [objc_getAssociatedObject(root, kContactsButtonKey) removeFromSuperview];
+    for (UIView *view in C9MovedViews(root)) view.transform = CGAffineTransformIdentity;
+    [C9MovedViews(root) removeAllObjects];
+}
+
+static void C9RestoreAllCallScreens(void) {
+    for (UIView *root in styledRoots) C9RestoreCallScreen(root);
+    [styledRoots removeAllObjects];
+}
+
 static const void *kStylePendingKey = &kStylePendingKey;
 static const void *kStyleTimeKey = &kStyleTimeKey;
 
 static void C9ScheduleCallStyling(UIView *root) {
+    if (!moduleOn) return;
     if ([objc_getAssociatedObject(root, kStylePendingKey) boolValue]) return;
     objc_setAssociatedObject(root, kStylePendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     double last = [objc_getAssociatedObject(root, kStyleTimeKey) doubleValue];
@@ -551,6 +580,9 @@ static void C9ScheduleCallStyling(UIView *root) {
         if (!view) return;
         objc_setAssociatedObject(view, kStylePendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(view, kStyleTimeKey, @(CFAbsoluteTimeGetCurrent()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!moduleOn) return;
+        if (!styledRoots) styledRoots = [NSHashTable weakObjectsHashTable];
+        [styledRoots addObject:view];
         @try {
             C9StyleCallScreen(view);
         } @catch (NSException *exception) {
@@ -583,7 +615,11 @@ static void C9ScheduleCallStyling(UIView *root) {
     NSString *name = NSStringFromClass([self class]);
     if (!([name hasPrefix:@"PH"] || [name hasPrefix:@"ICS"])) return;
     UIView *root = self.view;
-    if (!root.window || root.bounds.size.width < root.window.bounds.size.width * 0.9) return;
+    // Only full-screen call views. The bottom part of the iOS 17 call screen
+    // is a controller of its own; styling it as well moved the buttons twice,
+    // so they jumped between two places, and put a dark band behind them.
+    CGSize window = root.window.bounds.size;
+    if (!root.window || root.bounds.size.width < window.width * 0.9 || root.bounds.size.height < window.height * 0.9) return;
     C9ScheduleCallStyling(root);
     if (dumpArmed) {
         dumpArmed = NO;
@@ -595,13 +631,16 @@ static void C9ScheduleCallStyling(UIView *root) {
 %end
 
 %ctor {
-    if (!C9IsInCallService() || !C9TweakEnabled() || !C9SettingBool(@"callEnabled", YES)) return;
+    if (!C9IsInCallService()) return;
     C9CallReadSettings();
     C9CallLog(@"--- InCallService started, classic9 call module on (background %ld, layout %d, rings %d, icons %d)",
               (long)backgroundMode, classicLayout, classicButtons, classicIcons);
     %init(C9Call);
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9CallReadSettings();
+        // Turning the module off takes effect at once, without a restart.
+        if (!moduleOn) C9RestoreAllCallScreens();
+        else for (UIView *root in styledRoots) C9RestoreCallScreen(root);
     }];
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, C9CallDumpArmed,
                                     CFSTR(C9_NOTIFY_CALL_DUMP_ARM), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
