@@ -15,7 +15,7 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = $(C9_TWEAK)
-$(TWEAK_NAME)_FILES = Shared/C9Core.m Shared/C9NotificationTracker.xm \
+$(TWEAK_NAME)_FILES = Shared/C9Core.m Shared/C9NotificationTracker.xm Shared/C9ClassicIcons.m \
 	$(foreach module,$(C9_MODULES),$(wildcard Modules/$(module)/*.m) $(wildcard Modules/$(module)/*.xm))
 $(TWEAK_NAME)_CFLAGS = -fobjc-arc -IShared
 ifneq ($(filter Call Passcode,$(C9_MODULES)),)

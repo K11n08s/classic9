@@ -1,8 +1,8 @@
 Package: com.classic9.clock
 Name: classic9: Clock
-Version: 2.2.0
+Version: 2.8.0
 Architecture: iphoneos-arm64
-Description: iOS 9 clock layout on the lock screen: time on top, date below. Part of classic9 for iOS 15-17.
+Description: The time on top with the date underneath on the lock screen, as on iOS 9. Part of classic9 for iOS 15-17.
 Maintainer: classic9
 Author: classic9
 Section: Tweaks

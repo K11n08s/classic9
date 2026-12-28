@@ -5,7 +5,11 @@
 // AVSystemController; the stock HUD is hidden.
 
 #import "C9Core.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <substrate.h>
 #import <notify.h>
+#import "C9ClassicIcons.h"
 
 static const NSInteger kSegments = 16;
 static const CGFloat kHUDSize = 155.0;
@@ -17,6 +21,7 @@ static NSString *silentTitle;
 static BOOL showTitle;
 static BOOL ringerSwitchHUD;
 static BOOL hudOn;
+static BOOL hideIslandRinger;
 
 static void C9VolumeReadSettings(void) {
     volumeTitle = C9SettingString(@"volumeTitle", @"Volume");
@@ -26,6 +31,7 @@ static void C9VolumeReadSettings(void) {
     // Read on every settings change, so the switch works without a respring.
     hudOn = C9TweakEnabled() && C9SettingBool(@"volumeEnabled", YES);
     ringerSwitchHUD = hudOn && C9SettingBool(@"volumeRingerSwitch", YES);
+    hideIslandRinger = ringerSwitchHUD && C9SettingBool(@"volumeHideIslandRinger", YES);
 }
 
 @interface AVSystemController : NSObject
@@ -37,14 +43,9 @@ static void C9VolumeReadSettings(void) {
 @interface SBVolumeControl : NSObject
 @end
 
-@interface SBRingerControl : NSObject
-@end
-
 @interface SBVolumeHardwareButton : NSObject
 @end
 
-@interface SBRingerHUDViewController : UIViewController
-@end
 
 #pragma mark - HUD
 
@@ -53,37 +54,54 @@ static void C9VolumeReadSettings(void) {
 - (void)showRingerSwitch:(BOOL)silent;
 @end
 
+// Proportions and colors measured from the iOS 9 HUD: a 155 pt light blur
+// with small rounded corners, a semibold title near the top, a filled navy
+// speaker with three thin waves in the middle, and a bar of 16 white squares
+// on a dark track near the bottom.
+static UIColor *C9HUDInk(void) {
+    return [UIColor colorWithRed:0.10 green:0.11 blue:0.20 alpha:1.0];
+}
+
 @implementation C9VolumeHUDView {
     UIVisualEffectView *_background;
     UILabel *_title;
     UIImageView *_icon;
+    UIView *_track;
     NSArray<UIView *> *_segments;
+    BOOL _barHidden;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.userInteractionEnabled = NO;
-        self.layer.cornerRadius = 12.0;
+        self.layer.cornerRadius = round(kHUDSize * 0.065);
+        self.layer.cornerCurve = kCACornerCurveContinuous;
         self.clipsToBounds = YES;
 
-        _background = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialLight]];
+        // The plain light blur lets the colors behind it through, as iOS 9 did.
+        _background = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleLight]];
         [self addSubview:_background];
 
         _title = [[UILabel alloc] init];
-        _title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        _title.font = [UIFont systemFontOfSize:round(kHUDSize * 0.106) weight:UIFontWeightSemibold];
         _title.textAlignment = NSTextAlignmentCenter;
-        _title.textColor = [UIColor colorWithWhite:0.15 alpha:1.0];
+        _title.textColor = C9HUDInk();
         [self addSubview:_title];
 
         _icon = [[UIImageView alloc] init];
         _icon.contentMode = UIViewContentModeCenter;
-        _icon.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
+        _icon.tintColor = C9HUDInk();
         [self addSubview:_icon];
+
+        _track = [[UIView alloc] init];
+        _track.backgroundColor = [UIColor colorWithRed:0.06 green:0.11 blue:0.12 alpha:0.92];
+        [self addSubview:_track];
 
         NSMutableArray *segments = [NSMutableArray array];
         for (NSInteger i = 0; i < kSegments; i++) {
             UIView *segment = [[UIView alloc] init];
-            [self addSubview:segment];
+            segment.backgroundColor = [UIColor whiteColor];
+            [_track addSubview:segment];
             [segments addObject:segment];
         }
         _segments = segments;
@@ -93,33 +111,32 @@ static void C9VolumeReadSettings(void) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat width = self.bounds.size.width, height = self.bounds.size.height;
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     _background.frame = self.bounds;
-    _title.frame = CGRectMake(8, 14, width - 16, 20);
-    _icon.frame = CGRectMake(0, showTitle ? 36 : 24, width, 80);
+    _title.frame = CGRectMake(6, round(h * 0.155 - 11), w - 12, 22);
+    CGSize iconSize = CGSizeMake(round(w * 0.44), round(h * 0.38));
+    _icon.frame = CGRectMake(round((w - iconSize.width) / 2.0 + w * 0.02), round(h * 0.515 - iconSize.height / 2.0), iconSize.width, iconSize.height);
 
-    CGFloat barWidth = width - 32.0;
-    CGFloat gap = 1.0;
-    CGFloat segmentWidth = (barWidth - gap * (kSegments - 1)) / kSegments;
-    CGFloat y = height - 24.0;
+    CGFloat trackWidth = round(w * 0.77), trackHeight = round(w * 0.04);
+    _track.frame = CGRectMake(round((w - trackWidth) / 2.0), round(h * 0.845 - trackHeight / 2.0), trackWidth, trackHeight);
+    _track.hidden = _barHidden;
+    CGFloat inset = 1.0;
+    CGFloat cell = (trackWidth - inset) / kSegments;
     for (NSInteger i = 0; i < kSegments; i++) {
-        _segments[i].frame = CGRectMake(16.0 + i * (segmentWidth + gap), y, segmentWidth, 6.0);
+        _segments[i].frame = CGRectMake(inset + i * cell, inset, cell - inset, trackHeight - inset * 2.0);
     }
 }
 
 - (void)showVolume:(float)volume ringer:(BOOL)ringer {
     _title.hidden = !showTitle;
     _title.text = ringer ? ringerTitle : volumeTitle;
-    NSString *symbol = ringer ? (volume <= 0.001 ? @"bell.slash.fill" : @"bell.fill")
-                              : (volume <= 0.001 ? @"speaker.slash.fill" : @"speaker.wave.3.fill");
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:52 weight:UIImageSymbolWeightRegular];
-    _icon.image = [UIImage systemImageNamed:symbol withConfiguration:config];
+    [self layoutIfNeeded];
+    if (ringer) _icon.image = C9HUDBellIcon(_icon.bounds.size, volume <= 0.001);
+    else _icon.image = C9HUDSpeakerIcon(_icon.bounds.size, volume <= 0.001 ? 0 : 3);
 
     NSInteger filled = (NSInteger)lroundf(volume * kSegments);
-    for (NSInteger i = 0; i < kSegments; i++) {
-        _segments[i].hidden = NO;
-        _segments[i].backgroundColor = i < filled ? [UIColor colorWithWhite:0.15 alpha:1.0] : [UIColor colorWithWhite:0.15 alpha:0.18];
-    }
+    for (NSInteger i = 0; i < kSegments; i++) _segments[i].hidden = i >= filled;
+    _barHidden = NO;
     [self setNeedsLayout];
 }
 
@@ -127,9 +144,9 @@ static void C9VolumeReadSettings(void) {
 - (void)showRingerSwitch:(BOOL)silent {
     _title.hidden = !showTitle;
     _title.text = silent ? silentTitle : ringerTitle;
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:56 weight:UIImageSymbolWeightRegular];
-    _icon.image = [UIImage systemImageNamed:(silent ? @"bell.slash.fill" : @"bell.fill") withConfiguration:config];
-    for (UIView *segment in _segments) segment.hidden = YES;
+    [self layoutIfNeeded];
+    _icon.image = C9HUDBellIcon(_icon.bounds.size, silent);
+    _barHidden = YES;
     [self setNeedsLayout];
 }
 
@@ -148,6 +165,24 @@ static UIWindowScene *C9MainScene(void) {
     return nil;
 }
 
+// The angle of the app in front, relative to SpringBoard's portrait windows.
+static CGFloat C9ActiveRotation(UIWindow *window) {
+    UIApplication *app = [UIApplication sharedApplication];
+    long long orientation = 1;
+    SEL active = NSSelectorFromString(@"activeInterfaceOrientation");
+    if ([app respondsToSelector:active]) orientation = ((long long (*)(id, SEL))objc_msgSend)(app, active);
+    long long own = window.windowScene.interfaceOrientation;
+    CGFloat (^angle)(long long) = ^CGFloat(long long o) {
+        switch (o) {
+            case UIInterfaceOrientationLandscapeLeft: return -M_PI_2;
+            case UIInterfaceOrientationLandscapeRight: return M_PI_2;
+            case UIInterfaceOrientationPortraitUpsideDown: return M_PI;
+            default: return 0.0;
+        }
+    };
+    return angle(orientation) - angle(own);
+}
+
 static BOOL C9PrepareHUD(void) {
     if (!hudWindow) {
         UIWindowScene *scene = C9MainScene();
@@ -161,8 +196,14 @@ static BOOL C9PrepareHUD(void) {
         hudView = [[C9VolumeHUDView alloc] initWithFrame:CGRectMake(0, 0, kHUDSize, kHUDSize)];
         [hudWindow.rootViewController.view addSubview:hudView];
     }
-    hudWindow.frame = hudWindow.windowScene.coordinateSpace.bounds;
-    hudView.center = CGPointMake(CGRectGetMidX(hudWindow.bounds), CGRectGetMidY(hudWindow.bounds));
+    // SpringBoard's windows stay in portrait while an app is turned sideways.
+    // The HUD is put in the middle of the screen and turned to match the app.
+    CGRect screen = UIScreen.mainScreen.bounds;
+    hudWindow.frame = screen;
+    hudView.transform = CGAffineTransformIdentity;
+    hudView.bounds = CGRectMake(0, 0, kHUDSize, kHUDSize);
+    hudView.center = CGPointMake(CGRectGetMidX(screen), CGRectGetMidY(screen));
+    hudView.transform = CGAffineTransformMakeRotation(C9ActiveRotation(hudWindow));
     return YES;
 }
 
@@ -257,6 +298,82 @@ static void C9HideStockHUD(UIViewController *controller) {
     C9VolumeDidChange(NO);
 }
 
+#pragma mark - Dynamic Island ringer indicator
+
+// iOS 17 shows the Ring/Silent state in the Dynamic Island (or at the top).
+// The classes behind it have changed names between versions, so they are
+// found at run time: every SpringBoard class with "Ringer" in its name. Their
+// methods that present something (activate..., present..., show...) are
+// skipped while the iOS 9 HUD replaces them, and their views stay hidden. What
+// was found is written to Documents/classic9-ringer-hooks.txt.
+static NSMutableArray<NSString *> *ringerHookLog;
+
+static BOOL C9SimpleArguments(Method method) {
+    unsigned int count = method_getNumberOfArguments(method);
+    if (count > 6) return NO;
+    for (unsigned int i = 2; i < count; i++) {
+        char type[16] = {0};
+        method_getArgumentType(method, i, type, sizeof(type));
+        if (!strchr("@qQiIlLBcCsSfd#:", type[0])) return NO;
+    }
+    char ret[16] = {0};
+    method_getReturnType(method, ret, sizeof(ret));
+    return ret[0] == 'v';
+}
+
+static void C9SkipWhenHidingRinger(Class cls, SEL selector) {
+    __block IMP original = NULL;
+    id block = ^(id me, long a, long b, long c, long d) {
+        if (hideIslandRinger) return;
+        ((void (*)(id, SEL, long, long, long, long))original)(me, selector, a, b, c, d);
+    };
+    MSHookMessageEx(cls, selector, imp_implementationWithBlock(block), &original);
+}
+
+static void C9HideWhenHidingRinger(Class cls, SEL selector) {
+    __block IMP original = NULL;
+    id block = ^(id me, long a) {
+        ((void (*)(id, SEL, long))original)(me, selector, a);
+        if (!hideIslandRinger) return;
+        UIView *view = [me isKindOfClass:[UIViewController class]] ? [(UIViewController *)me viewIfLoaded] : (UIView *)me;
+        view.alpha = 0.0;
+    };
+    MSHookMessageEx(cls, selector, imp_implementationWithBlock(block), &original);
+}
+
+static void C9FindRingerIndicator(void) {
+    ringerHookLog = [NSMutableArray array];
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = class_getName(classes[i]);
+        if (!strstr(name, "Ringer") || strstr(name, "C9")) continue;
+        Class cls = classes[i];
+        BOOL isController = [cls isSubclassOfClass:[UIViewController class]];
+        BOOL isView = [cls isSubclassOfClass:[UIView class]];
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        for (unsigned int m = 0; m < methodCount; m++) {
+            SEL selector = method_getName(methods[m]);
+            const char *sel = sel_getName(selector);
+            const char *bare = sel[0] == '_' ? sel + 1 : sel;
+            BOOL presents = strncmp(bare, "activate", 8) == 0 || strncmp(bare, "present", 7) == 0 || strncmp(bare, "show", 4) == 0;
+            if (presents && C9SimpleArguments(methods[m])) {
+                C9SkipWhenHidingRinger(cls, selector);
+                [ringerHookLog addObject:[NSString stringWithFormat:@"skip  -[%s %s]", name, sel]];
+            } else if ((isController && strcmp(sel, "viewWillAppear:") == 0) || (isView && strcmp(sel, "didMoveToWindow") == 0)) {
+                C9HideWhenHidingRinger(cls, selector);
+                [ringerHookLog addObject:[NSString stringWithFormat:@"hide  -[%s %s]", name, sel]];
+            }
+        }
+        free(methods);
+    }
+    free(classes);
+    NSString *text = [NSString stringWithFormat:@"classic9 ringer indicator hooks (iOS %@)\n%@\n",
+                      UIDevice.currentDevice.systemVersion, [ringerHookLog componentsJoinedByString:@"\n"]];
+    [text writeToFile:@"/var/mobile/Documents/classic9-ringer-hooks.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 %group C9Volume
 
 // SpringBoard's own volume handling; called for every button press.
@@ -290,24 +407,6 @@ static void C9HideStockHUD(UIViewController *controller) {
 // The Ring/Silent switch: the stock indicator (at the top, or in the Dynamic
 // Island) is not shown; the iOS 9 HUD appears in the middle instead. The new
 // state is read from the public "ringerstate" notification.
-%hook SBRingerControl
-- (void)activateRingerHUDFromMuteSwitch:(int)state {
-    if (!ringerSwitchHUD) %orig;
-}
-- (void)activateRingerHUD:(int)type withInitialVolume:(float)volume fromSource:(int)source {
-    if (!ringerSwitchHUD) %orig;
-}
-%end
-
-%hook SBRingerHUDViewController
-- (void)viewWillLayoutSubviews {
-    %orig;
-    if (ringerSwitchHUD) {
-        self.view.alpha = 0.0;
-        self.view.hidden = YES;
-    }
-}
-%end
 
 %hook SBElasticVolumeViewController
 - (void)viewWillLayoutSubviews {
@@ -336,6 +435,7 @@ static void C9HideStockHUD(UIViewController *controller) {
     if (!C9IsSpringBoard()) return;
     C9VolumeReadSettings();
     %init(C9Volume);
+    C9FindRingerIndicator();
 
     NSString *notification = @"AVSystemController_SystemVolumeDidChangeNotification";
     dispatch_async(dispatch_get_main_queue(), ^{

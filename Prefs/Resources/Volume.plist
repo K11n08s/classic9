@@ -39,6 +39,20 @@
 			<string>Ring/Silent Switch HUD</string>
 		</dict>
 		<dict>
+			<key>PostNotification</key>
+			<string>com.classic9/prefsChanged</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.classic9.prefs</string>
+			<key>key</key>
+			<string>volumeHideIslandRinger</string>
+			<key>label</key>
+			<string>Hide Dynamic Island Indicator</string>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>

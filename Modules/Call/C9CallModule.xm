@@ -13,6 +13,7 @@
 
 #import "C9Core.h"
 #import "C9RingButton.h"
+#import "C9ClassicIcons.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -25,6 +26,9 @@ typedef NS_ENUM(NSInteger, C9CallRole) {
     C9CallRoleFaceTime,
     C9CallRoleContacts,
     C9CallRoleEnd,
+    // A button of the app that placed the call (WhatsApp and the like). On
+    // iOS 16 it took the place of Contacts.
+    C9CallRoleApp,
 };
 
 static BOOL classicButtons;
@@ -126,6 +130,15 @@ static C9CallRole C9RoleForButton(UIControl *button) {
     return C9CallRoleUnknown;
 }
 
+// True when a view shows a picture that is not an SF Symbol: an app's own icon.
+static BOOL C9HasPicture(UIView *view, NSInteger depth) {
+    if (!view || depth > 6) return NO;
+    if ([view isKindOfClass:[UIImageView class]] && ((UIImageView *)view).image) return YES;
+    if ([view isKindOfClass:[UIButton class]] && [(UIButton *)view imageForState:UIControlStateNormal]) return YES;
+    for (UIView *subview in view.subviews) if (C9HasPicture(subview, depth + 1)) return YES;
+    return NO;
+}
+
 // Marks the Contacts button made by classic9. It must not be taken for a system
 // button: that removed it on every other pass, so it flickered.
 static const void *kOwnButtonKey = &kOwnButtonKey;
@@ -137,6 +150,7 @@ static void C9CollectCallButtons(UIView *view, NSInteger depth, NSMutableDiction
         CGSize size = view.bounds.size;
         if (size.width >= 56.0 && size.width <= 120.0 && size.height >= size.width - 4.0 && size.height <= size.width * 1.8) {
             C9CallRole role = C9RoleForButton((UIControl *)view);
+            if (role == C9CallRoleUnknown && !C9FirstSymbol(view, 0) && C9HasPicture(view, 0)) role = C9CallRoleApp;
             if (role != C9CallRoleUnknown && !buttons[@(role)]) {
                 buttons[@(role)] = (UIControl *)view;
                 return;
@@ -231,28 +245,79 @@ static BOOL C9IsPlainBackground(UIView *view) {
            [name containsString:@"Backdrop"] || [name containsString:@"Wallpaper"] || [name containsString:@"Material"];
 }
 
-static UIView *C9BackdropHost(UIView *view, CGSize full, NSInteger depth, UIView *backdrop) {
-    if (depth >= 4) return view;
-    UIView *first = nil;
-    for (UIView *subview in view.subviews) {
-        if (subview == backdrop || subview.hidden) continue;
-        first = subview;
-        break;
+// The iOS 17 call screen is a stack of full-screen views (see the call log):
+// its gray gradient is drawn somewhere inside them, above the backdrop. Inside
+// that stack, full-screen views holding the call get a clear background, and
+// full-screen pictures, gradients and fills with nothing of the call inside
+// are hidden. Everything changed is remembered and put back when the module is
+// turned off. Containers are never hidden.
+static NSHashTable<UIView *> *hiddenBackgrounds;
+static NSHashTable<CALayer *> *hiddenLayers;
+static NSMapTable<UIView *, UIColor *> *clearedColors;
+
+static BOOL C9IsFullScreen(UIView *view, CGSize full) {
+    return view.bounds.size.width >= full.width * 0.95 && view.bounds.size.height >= full.height * 0.95;
+}
+
+// Only the views on the way down to the End button are visited, so a contact
+// card or anything else shown in the call screen keeps its own background.
+static NSHashTable<UIView *> *callPath;
+
+static void C9UncoverBackdrop(UIView *view, CGSize full, NSInteger depth, UIView *backdrop) {
+    if (!view || depth > 14 || view == backdrop) return;
+    if (!hiddenBackgrounds) {
+        hiddenBackgrounds = [NSHashTable weakObjectsHashTable];
+        hiddenLayers = [NSHashTable weakObjectsHashTable];
+        clearedColors = [NSMapTable weakToStrongObjectsMapTable];
     }
-    if (!first || C9IsPlainBackground(first)) return view;
-    BOOL fullScreen = first.bounds.size.width >= full.width * 0.95 && first.bounds.size.height >= full.height * 0.95;
-    if (!fullScreen || !C9HoldsCallContent(first, 0)) return view;
-    return C9BackdropHost(first, full, depth + 1, backdrop);
+    if (depth > 0) {
+        if (view.backgroundColor && ![view.backgroundColor isEqual:[UIColor clearColor]]) {
+            if (![clearedColors objectForKey:view]) [clearedColors setObject:view.backgroundColor forKey:view];
+            view.backgroundColor = [UIColor clearColor];
+        }
+    }
+    // Layers that are not views: a gradient, or a full-size fill or picture.
+    for (CALayer *layer in view.layer.sublayers) {
+        if ([layer.delegate isKindOfClass:[UIView class]] || layer.hidden) continue;
+        BOOL big = layer.bounds.size.width >= full.width * 0.95 && layer.bounds.size.height >= full.height * 0.95;
+        if (big && ([layer isKindOfClass:[CAGradientLayer class]] || layer.backgroundColor || layer.contents)) {
+            layer.hidden = YES;
+            [hiddenLayers addObject:layer];
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        if (subview == backdrop || subview.hidden || !C9IsFullScreen(subview, full)) continue;
+        if ([callPath containsObject:subview]) {
+            C9UncoverBackdrop(subview, full, depth + 1, backdrop);
+            continue;
+        }
+        if (C9HoldsCallContent(subview, 0)) continue;
+        BOOL plain = C9IsPlainBackground(subview) || [subview.layer isKindOfClass:[CAGradientLayer class]] || subview.subviews.count == 0;
+        if (plain) {
+            subview.hidden = YES;
+            [hiddenBackgrounds addObject:subview];
+        }
+    }
+}
+
+static void C9RestoreBackgrounds(void) {
+    for (UIView *view in hiddenBackgrounds) view.hidden = NO;
+    for (CALayer *layer in hiddenLayers) layer.hidden = NO;
+    for (UIView *view in clearedColors) view.backgroundColor = [clearedColors objectForKey:view];
+    [hiddenBackgrounds removeAllObjects];
+    [hiddenLayers removeAllObjects];
+    [clearedColors removeAllObjects];
 }
 
 // iOS 9 drew the call over a dark blur of the wallpaper. The backdrop is put
 // right under the lowest view that holds call content, so the iOS 17 gray
 // gradient or poster below it is covered, while nothing of the system is hidden
 // or changed. A picture chosen in Settings replaces the wallpaper.
-static void C9ApplyCallBackground(UIView *root) {
+static void C9ApplyCallBackground(UIView *root, UIView *endButton) {
     UIView *backdrop = objc_getAssociatedObject(root, kBackgroundKey);
     if (backgroundMode == 0) {
         [backdrop removeFromSuperview];
+        C9RestoreBackgrounds();
         return;
     }
     NSData *picture = C9SettingData(@"callBackgroundImage") ?: C9SettingData(@"callWallpaperImage");
@@ -279,29 +344,15 @@ static void C9ApplyCallBackground(UIView *root) {
         }
         objc_setAssociatedObject(root, kBackgroundKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    // The gray gradient often sits a level or two down, inside full-screen
-    // containers, not in the root itself. Go down while the first view is
-    // such a container, so the backdrop ends up just above that gradient.
-    UIView *host = C9BackdropHost(root, root.bounds.size, 0, backdrop);
-    if (backdrop.superview && backdrop.superview != host) [backdrop removeFromSuperview];
-    root = host;
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
-
-    // Only a leading run of plain background views (an image, a blur, a
-    // gradient, a poster) with nothing inside may end up below the backdrop.
-    // Anything else, even an empty container, stays above it.
-    NSUInteger index = 0;
-    for (UIView *subview in root.subviews) {
-        if (subview == backdrop) continue;
-        if (!C9IsPlainBackground(subview) || C9HoldsCallContent(subview, 0)) break;
-        index++;
-    }
-    if (backdrop.superview != root) [root insertSubview:backdrop atIndex:index];
-    else if ([root.subviews indexOfObject:backdrop] != index) {
+    if (backdrop.superview != root || root.subviews.firstObject != backdrop) {
         [backdrop removeFromSuperview];
-        [root insertSubview:backdrop atIndex:index];
+        [root insertSubview:backdrop atIndex:0];
     }
+    callPath = [NSHashTable weakObjectsHashTable];
+    for (UIView *v = endButton; v && v != root; v = v.superview) [callPath addObject:v];
+    C9UncoverBackdrop(root, root.bounds.size, 0, backdrop);
 }
 
 #pragma mark - Contacts button
@@ -352,8 +403,7 @@ static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
     button = [UIButton buttonWithType:UIButtonTypeCustom];
     objc_setAssociatedObject(button, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     button.frame = CGRectMake(0, 0, diameter, diameter + 30.0);
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightLight];
-    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"person.fill" withConfiguration:config]];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:C9CallIcon(@"contacts", round(diameter * 0.42))];
     icon.tintColor = [UIColor whiteColor];
     icon.center = CGPointMake(diameter / 2.0, diameter / 2.0);
     icon.userInteractionEnabled = NO;
@@ -406,18 +456,6 @@ static CGAffineTransform C9LeftAlignedTransform(UILabel *label, UIView *root, CG
 
 #pragma mark - iOS 9 icons
 
-static NSString *C9ClassicSymbol(C9CallRole role, NSString *current) {
-    switch (role) {
-        case C9CallRoleMute: return @"mic.slash";
-        case C9CallRoleKeypad: return @"circle.grid.3x3.fill";
-        // Keep AirPods and other audio routes; only the plain speaker changes.
-        case C9CallRoleSpeaker: return [current containsString:@"speaker"] ? @"speaker.wave.3" : nil;
-        case C9CallRoleAdd: return @"plus";
-        case C9CallRoleFaceTime: return @"video.fill";
-        case C9CallRoleContacts: return @"person.fill";
-        default: return nil;
-    }
-}
 
 static UIImageView *C9SymbolImageView(UIView *view, NSInteger depth) {
     if (!view || depth > 6) return nil;
@@ -429,21 +467,48 @@ static UIImageView *C9SymbolImageView(UIView *view, NSInteger depth) {
     return nil;
 }
 
-static const void *kIconSwapsKey = &kIconSwapsKey;
+// The iOS 9 icons are drawn in code and laid over the system icon, which is
+// only made invisible. The system can change its own icon as often as it
+// likes; nothing is replaced, so nothing fights over it.
+static const void *kIconOverlayKey = &kIconOverlayKey;
+
+static NSString *C9IconNameForRole(C9CallRole role) {
+    switch (role) {
+        case C9CallRoleMute: return @"mute";
+        case C9CallRoleKeypad: return @"keypad";
+        case C9CallRoleSpeaker: return @"speaker";
+        case C9CallRoleAdd: return @"add";
+        case C9CallRoleFaceTime: return @"facetime";
+        case C9CallRoleContacts: return @"contacts";
+        default: return nil;
+    }
+}
 
 static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
-    UIImageView *imageView = C9SymbolImageView(button, 0);
-    NSString *current = C9SymbolName(imageView.image);
-    NSString *symbol = C9ClassicSymbol(role, current ?: @"");
-    if (!imageView || !symbol || [current isEqualToString:symbol]) return;
-    // If the system keeps putting its own icon back, stop after a few tries
-    // instead of fighting it on every layout pass.
-    NSInteger swaps = [objc_getAssociatedObject(imageView, kIconSwapsKey) integerValue];
-    if (swaps >= 3) return;
-    objc_setAssociatedObject(imageView, kIconSwapsKey, @(swaps + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:30 weight:UIImageSymbolWeightLight];
-    UIImage *image = [UIImage systemImageNamed:symbol withConfiguration:config];
-    if (image) imageView.image = [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    UIImageView *glyph = C9SymbolImageView(button, 0);
+    NSString *name = C9IconNameForRole(role);
+    UIImageView *overlay = objc_getAssociatedObject(button, kIconOverlayKey);
+    if (!glyph || !name || !classicIcons) {
+        [overlay removeFromSuperview];
+        glyph.alpha = 1.0;
+        return;
+    }
+    CGFloat size = round(button.bounds.size.width * 0.42);
+    if (!overlay || overlay.tag != (NSInteger)size * 100 + role) {
+        [overlay removeFromSuperview];
+        overlay = [[UIImageView alloc] initWithImage:C9CallIcon(name, size)];
+        overlay.tag = (NSInteger)size * 100 + role;
+        overlay.userInteractionEnabled = NO;
+        objc_setAssociatedObject(overlay, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(button, kIconOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (overlay.superview != button) [button addSubview:overlay];
+    else if (button.subviews.lastObject != overlay) [button bringSubviewToFront:overlay];
+    overlay.bounds = CGRectMake(0, 0, size, size);
+    // Centered on the circle, which is the top part of a button with a caption.
+    overlay.center = CGPointMake(button.bounds.size.width / 2.0, button.bounds.size.width / 2.0);
+    overlay.tintColor = button.isSelected ? [UIColor blackColor] : [UIColor whiteColor];
+    if (glyph.alpha > 0.0) glyph.alpha = 0.0;
 }
 
 // The first levels of the call screen, for the log.
@@ -464,8 +529,18 @@ static NSString *C9OutlineTree(UIView *view, NSInteger depth) {
 // backdrop layers are hidden, and views next to that path that hold neither
 // the icon nor a caption are hidden. Only the icon and caption are left, for
 // the thin ring to go around.
+static UIImageView *C9PictureView(UIView *view, NSInteger depth) {
+    if (!view || depth > 6 || objc_getAssociatedObject(view, &kOwnButtonKey)) return nil;
+    if ([view isKindOfClass:[UIImageView class]] && ((UIImageView *)view).image) return (UIImageView *)view;
+    for (UIView *subview in view.subviews) {
+        UIImageView *found = C9PictureView(subview, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
 static void C9ClearButtonDisc(UIControl *button) {
-    UIImageView *glyph = C9SymbolImageView(button, 0);
+    UIImageView *glyph = C9SymbolImageView(button, 0) ?: C9PictureView(button, 0);
     if (!glyph) return;
     for (UIView *v = glyph; v && v != button.superview; v = v.superview) {
         if (v != glyph) {
@@ -480,7 +555,7 @@ static void C9ClearButtonDisc(UIControl *button) {
         }
         if (v == button) break;
         for (UIView *sibling in v.superview.subviews) {
-            if (sibling == v || [sibling isKindOfClass:[UILabel class]]) continue;
+            if (sibling == v || [sibling isKindOfClass:[UILabel class]] || objc_getAssociatedObject(sibling, &kOwnButtonKey)) continue;
             if (C9SymbolImageView(sibling, 0) || C9CaptionInside(sibling, 0)) continue;
             if (sibling.alpha > 0.0) sibling.alpha = 0.0;
         }
@@ -505,14 +580,14 @@ static void C9StyleCallScreen(UIView *root) {
         C9CallLog(@"styling %@ (%.0fx%.0f), buttons %@", NSStringFromClass([root class]), width, height, [roles componentsJoinedByString:@","]);
         if (styled == 1) C9CallLog(@"top of the call screen:\n%@", C9OutlineTree(root, 0));
     }
-    C9ApplyCallBackground(root);
+    C9ApplyCallBackground(root, end);
 
     [UIView performWithoutAnimation:^{
         if (classicButtons) {
             for (NSNumber *role in buttons) {
                 if (role.integerValue == C9CallRoleEnd) continue;
                 UIControl *button = buttons[role];
-                if (classicIcons) C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
+                C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
                 // A thin, translucent ring picks up the color of the background like iOS 9.
                 C9ApplyRingStyleWithLine(button, button.bounds.size.width, kCallRingLine, [UIColor colorWithWhite:1.0 alpha:0.55]);
                 C9ClearButtonDisc(button);
@@ -528,15 +603,18 @@ static void C9StyleCallScreen(UIView *root) {
         }
 
         if (classicLayout) {
-            // Positions measured from the iOS 9 call screen.
-            CGFloat column = width * 0.275;
-            CGFloat rowOne = height * 0.384;
-            CGFloat rowTwo = height * 0.564;
+            // Positions measured from the iOS 16 call screen, which kept the
+            // iOS 9 grid in the middle with End alone below it.
+            CGFloat column = width * 0.272;
+            CGFloat rowOne = height * 0.376;
+            CGFloat rowTwo = height * 0.529;
+            // An app's own button (WhatsApp...) takes the place of Contacts.
+            C9CallRole sixth = buttons[@(C9CallRoleContacts)] ? C9CallRoleContacts : C9CallRoleApp;
             NSArray<NSNumber *> *grid = @[@(C9CallRoleMute), @(C9CallRoleKeypad), @(C9CallRoleSpeaker),
-                                          @(C9CallRoleAdd), @(C9CallRoleFaceTime), @(C9CallRoleContacts)];
+                                          @(C9CallRoleAdd), @(C9CallRoleFaceTime), @(sixth)];
             UIControl *sample = buttons[@(C9CallRoleMute)] ?: buttons[@(C9CallRoleKeypad)] ?: buttons[@(C9CallRoleSpeaker)];
             UIButton *contacts = objc_getAssociatedObject(root, kContactsButtonKey);
-            if (contactsButtonEnabled && !buttons[@(C9CallRoleContacts)] && sample) {
+            if (contactsButtonEnabled && !buttons[@(C9CallRoleContacts)] && !buttons[@(C9CallRoleApp)] && sample) {
                 contacts = C9ContactsButton(root, sample);
                 if (contacts.superview != root) [root addSubview:contacts];
                 CGFloat x = width / 2.0 + column;
@@ -555,7 +633,7 @@ static void C9StyleCallScreen(UIView *root) {
                 y += (button.bounds.size.height - button.bounds.size.width) / 2.0;
                 C9MoveCenter(button, CGPointMake(x, y), root, C9CaptionForButton(button));
             }
-            CGFloat endY = height * 0.817;
+            CGFloat endY = height * 0.78;
             endY += (end.bounds.size.height - end.bounds.size.width) / 2.0;
             C9MoveCenter(end, CGPointMake(width / 2.0, endY), root, C9CaptionForButton(end));
         }
@@ -644,6 +722,7 @@ static void C9RestoreCallScreen(UIView *root) {
 }
 
 static void C9RestoreAllCallScreens(void) {
+    C9RestoreBackgrounds();
     for (UIView *root in styledRoots) C9RestoreCallScreen(root);
     [styledRoots removeAllObjects];
 }

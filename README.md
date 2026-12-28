@@ -9,6 +9,8 @@ Install everything at once, or only the modules you want.
 |---|---|
 | `com.classic9` | All modules in one package |
 | `com.classic9.slider` | Slide to Unlock |
+| `com.classic9.clock` | Clock layout |
+| `com.classic9.notifications` | Notifications |
 | `com.classic9.passcode` | Passcode keypad |
 | `com.classic9.music` | Music Player |
 | `com.classic9.call` | Call screen |
@@ -23,6 +25,9 @@ SlideToUnlock17x packages.
 ## Modules
 
 - **Slide to Unlock** – iOS 9 label with glint, scaled to the screen. Swipe right anywhere on the lock screen to unlock; the label follows your finger.
+- **Clock** – the time on top with the date underneath, as on iOS 9.
+- **Notifications** – listed from the top right under the clock, always as a list
+  instead of a stack or a count.
 - **Passcode** – thin ring keys that fill while touched, like the iOS 9 keypad.
 - **Music Player** – iOS 9 style lock screen player: progress, title, artist,
   transport buttons, volume and large artwork. Hides the stock player and the clock
@@ -36,7 +41,9 @@ SlideToUnlock17x packages.
   blue, red and green iOS 9 waveform, which moves with your voice. The iOS 17 orb
   is hidden. What you say and Siri's answers are written at the top in large thin
   white text, without the iOS 17 bubbles.
-- **Volume HUD** – the iOS 9 volume box in the middle of the screen.
+- **Volume HUD** – the iOS 9 volume box in the middle of the screen, with the iOS 9
+  speaker, segment bar and light blur, turned with the app in landscape. The
+  Ring/Silent switch shows it too, without the Dynamic Island indicator.
 - **Lock Sound** – plays the iOS 9 lock sound. A file at
   `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too) replaces it.
 

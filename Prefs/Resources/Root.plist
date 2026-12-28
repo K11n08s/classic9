@@ -42,6 +42,26 @@
 		</dict>
 		<dict>
 			<key>c9Plist</key>
+			<string>Clock</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>C9ListController</string>
+			<key>label</key>
+			<string>Clock</string>
+		</dict>
+		<dict>
+			<key>c9Plist</key>
+			<string>Notifications</string>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>C9ListController</string>
+			<key>label</key>
+			<string>Notifications</string>
+		</dict>
+		<dict>
+			<key>c9Plist</key>
 			<string>Passcode</string>
 			<key>cell</key>
 			<string>PSLinkCell</string>
