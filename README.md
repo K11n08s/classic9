@@ -68,7 +68,7 @@ A12 and newer). Start it from the Actions tab (it does not run on every push) an
 Locally on macOS with Theos and the iPhoneOS 16.5 SDK from theos/sdks:
 ```
 ./build.sh                 # every package
-./build.sh music search    # selected packages
+./build.sh music volume    # selected packages
 ```
 
 ## License

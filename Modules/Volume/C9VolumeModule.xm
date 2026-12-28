@@ -14,6 +14,7 @@
 static const NSInteger kSegments = 16;
 static const CGFloat kHUDSize = 155.0;
 static const NSTimeInterval kVisibleTime = 1.5;
+static const NSTimeInterval kFadeTime = 0.4;
 
 static NSString *volumeTitle;
 static NSString *ringerTitle;
@@ -52,50 +53,65 @@ static void C9VolumeReadSettings(void) {
 @interface C9VolumeHUDView : UIView
 - (void)showVolume:(float)volume ringer:(BOOL)ringer;
 - (void)showRingerSwitch:(BOOL)silent;
+// Shown at once, as on iOS 9.
+- (void)appear;
+// Call inside an animation block: the blur and the content fade together.
+- (void)fade;
 @end
 
-// Proportions and colors measured from the iOS 9 HUD: a 155 pt light blur
-// with small rounded corners, a semibold title near the top, a filled navy
-// speaker with three thin waves in the middle, and a bar of 16 white squares
-// on a dark track near the bottom.
 static UIColor *C9HUDInk(void) {
-    return [UIColor colorWithRed:0.10 green:0.11 blue:0.20 alpha:1.0];
+    return [UIColor colorWithRed:0.07 green:0.09 blue:0.16 alpha:1.0];
 }
 
+static void C9StopAnimations(UIView *view) {
+    [view.layer removeAllAnimations];
+    for (UIView *subview in view.subviews) C9StopAnimations(subview);
+}
+
+// Measured from screenshots of the iOS 9 HUD: a 155 pt light blur, a regular
+// 16 pt title, the icon, and a 129 x 7 pt dark track holding 16 white cells of
+// 7 x 5 pt with 1 pt between them.
 @implementation C9VolumeHUDView {
     UIVisualEffectView *_background;
+    UIBlurEffect *_blur;
+    UIView *_content;
     UILabel *_title;
     UIImageView *_icon;
     UIView *_track;
     NSArray<UIView *> *_segments;
-    BOOL _barHidden;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.userInteractionEnabled = NO;
-        self.layer.cornerRadius = round(kHUDSize * 0.065);
-        self.layer.cornerCurve = kCACornerCurveContinuous;
-        self.clipsToBounds = YES;
 
         // The plain light blur lets the colors behind it through, as iOS 9 did.
-        _background = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleLight]];
+        // The corners are cut on the effect view itself, and its alpha is never
+        // changed: a see-through parent stops the blur from working.
+        _blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleLight];
+        _background = [[UIVisualEffectView alloc] initWithEffect:_blur];
+        _background.layer.cornerRadius = 9.0;
+        _background.clipsToBounds = YES;
         [self addSubview:_background];
 
+        _content = [[UIView alloc] init];
+        [_background.contentView addSubview:_content];
+
         _title = [[UILabel alloc] init];
-        _title.font = [UIFont systemFontOfSize:round(kHUDSize * 0.106) weight:UIFontWeightSemibold];
+        _title.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
         _title.textAlignment = NSTextAlignmentCenter;
         _title.textColor = C9HUDInk();
-        [self addSubview:_title];
+        _title.adjustsFontSizeToFitWidth = YES;
+        _title.minimumScaleFactor = 0.6;
+        [_content addSubview:_title];
 
         _icon = [[UIImageView alloc] init];
-        _icon.contentMode = UIViewContentModeCenter;
         _icon.tintColor = C9HUDInk();
-        [self addSubview:_icon];
+        [_content addSubview:_icon];
 
         _track = [[UIView alloc] init];
-        _track.backgroundColor = [UIColor colorWithRed:0.06 green:0.11 blue:0.12 alpha:0.92];
-        [self addSubview:_track];
+        _track.backgroundColor = C9HUDInk();
+        [_content addSubview:_track];
 
         NSMutableArray *segments = [NSMutableArray array];
         for (NSInteger i = 0; i < kSegments; i++) {
@@ -111,43 +127,43 @@ static UIColor *C9HUDInk(void) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
     _background.frame = self.bounds;
-    _title.frame = CGRectMake(6, round(h * 0.155 - 11), w - 12, 22);
-    CGSize iconSize = CGSizeMake(round(w * 0.44), round(h * 0.38));
-    _icon.frame = CGRectMake(round((w - iconSize.width) / 2.0 + w * 0.02), round(h * 0.515 - iconSize.height / 2.0), iconSize.width, iconSize.height);
-
-    CGFloat trackWidth = round(w * 0.77), trackHeight = round(w * 0.04);
-    _track.frame = CGRectMake(round((w - trackWidth) / 2.0), round(h * 0.845 - trackHeight / 2.0), trackWidth, trackHeight);
-    _track.hidden = _barHidden;
-    CGFloat inset = 1.0;
-    CGFloat cell = (trackWidth - inset) / kSegments;
-    for (NSInteger i = 0; i < kSegments; i++) {
-        _segments[i].frame = CGRectMake(inset + i * cell, inset, cell - inset, trackHeight - inset * 2.0);
-    }
+    _content.frame = self.bounds;
+    _icon.frame = self.bounds;
+    _title.frame = CGRectMake(8, 9, kHUDSize - 16, 22);
+    _track.frame = CGRectMake(13, 132, 129, 7);
+    for (NSInteger i = 0; i < kSegments; i++) _segments[i].frame = CGRectMake(1 + i * 8, 1, 7, 5);
 }
 
 - (void)showVolume:(float)volume ringer:(BOOL)ringer {
     _title.hidden = !showTitle;
     _title.text = ringer ? ringerTitle : volumeTitle;
-    [self layoutIfNeeded];
-    if (ringer) _icon.image = C9HUDBellIcon(_icon.bounds.size, volume <= 0.001);
-    else _icon.image = C9HUDSpeakerIcon(_icon.bounds.size, volume <= 0.001 ? 0 : 3);
-
+    _icon.image = ringer ? C9HUDBellIcon(kHUDSize, volume <= 0.001) : C9HUDSpeakerIcon(kHUDSize, volume <= 0.001 ? 0 : 3);
     NSInteger filled = (NSInteger)lroundf(volume * kSegments);
     for (NSInteger i = 0; i < kSegments; i++) _segments[i].hidden = i >= filled;
-    _barHidden = NO;
-    [self setNeedsLayout];
+    _track.hidden = NO;
 }
 
 // The Ring/Silent switch: a bell (crossed out when silent) and a title, no bar.
 - (void)showRingerSwitch:(BOOL)silent {
     _title.hidden = !showTitle;
     _title.text = silent ? silentTitle : ringerTitle;
-    [self layoutIfNeeded];
-    _icon.image = C9HUDBellIcon(_icon.bounds.size, silent);
-    _barHidden = YES;
-    [self setNeedsLayout];
+    _icon.image = C9HUDBellIcon(kHUDSize, silent);
+    _track.hidden = YES;
+}
+
+- (void)appear {
+    if (_background.effect && _content.alpha == 1.0) return;
+    C9StopAnimations(_background);
+    [UIView performWithoutAnimation:^{
+        self->_background.effect = self->_blur;
+        self->_content.alpha = 1.0;
+    }];
+}
+
+- (void)fade {
+    _background.effect = nil;
+    _content.alpha = 0.0;
 }
 
 @end
@@ -156,67 +172,156 @@ static UIWindow *hudWindow;
 static C9VolumeHUDView *hudView;
 static NSUInteger showToken = 0;
 
+// SpringBoard has several scenes (other displays among them); the HUD belongs
+// on the main one.
 static UIWindowScene *C9MainScene(void) {
+    UIWindowScene *best = nil;
+    NSInteger bestScore = -1;
+    SEL isMain = NSSelectorFromString(@"isMainDisplayWindowScene");
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState != UISceneActivationStateUnattached) {
-            return (UIWindowScene *)scene;
+        if (![scene isKindOfClass:[UIWindowScene class]] || scene.activationState == UISceneActivationStateUnattached) continue;
+        UIWindowScene *candidate = (UIWindowScene *)scene;
+        NSInteger score = 0;
+        if (candidate.screen == UIScreen.mainScreen) score += 2;
+        if ([candidate respondsToSelector:isMain] && ((BOOL (*)(id, SEL))objc_msgSend)(candidate, isMain)) score += 4;
+        if (candidate.activationState == UISceneActivationStateForegroundActive) score += 1;
+        if (score > bestScore) {
+            best = candidate;
+            bestScore = score;
         }
     }
-    return nil;
+    return best;
 }
 
-// The angle of the app in front, relative to SpringBoard's portrait windows.
-static CGFloat C9ActiveRotation(UIWindow *window) {
+static CGFloat C9AngleOfOrientation(long long orientation) {
+    switch (orientation) {
+        case UIInterfaceOrientationLandscapeLeft: return -M_PI_2;
+        case UIInterfaceOrientationLandscapeRight: return M_PI_2;
+        case UIInterfaceOrientationPortraitUpsideDown: return M_PI;
+        default: return 0.0;
+    }
+}
+
+static long long C9ActiveOrientation(void) {
     UIApplication *app = [UIApplication sharedApplication];
-    long long orientation = 1;
     SEL active = NSSelectorFromString(@"activeInterfaceOrientation");
-    if ([app respondsToSelector:active]) orientation = ((long long (*)(id, SEL))objc_msgSend)(app, active);
-    long long own = window.windowScene.interfaceOrientation;
-    CGFloat (^angle)(long long) = ^CGFloat(long long o) {
-        switch (o) {
-            case UIInterfaceOrientationLandscapeLeft: return -M_PI_2;
-            case UIInterfaceOrientationLandscapeRight: return M_PI_2;
-            case UIInterfaceOrientationPortraitUpsideDown: return M_PI;
-            default: return 0.0;
-        }
-    };
-    return angle(orientation) - angle(own);
+    if (![app respondsToSelector:active]) return UIInterfaceOrientationPortrait;
+    return ((long long (*)(id, SEL))objc_msgSend)(app, active);
+}
+
+// How far UIKit has already turned `view` on the physical screen. SpringBoard
+// turns the HUD's window along with the app, but its scene does not report that
+// orientation, so it is measured instead of asked for.
+static CGFloat C9AngleOnScreen(UIView *view) {
+    id<UICoordinateSpace> fixed = UIScreen.mainScreen.fixedCoordinateSpace;
+    CGPoint a = [view convertPoint:CGPointZero toCoordinateSpace:fixed];
+    CGPoint b = [view convertPoint:CGPointMake(100, 0) toCoordinateSpace:fixed];
+    return atan2(b.y - a.y, b.x - a.x);
+}
+
+// The turn the HUD still needs on top of its window's, from -pi to pi.
+static CGFloat C9MissingAngle(void) {
+    CGFloat angle = C9AngleOfOrientation(C9ActiveOrientation()) - C9AngleOnScreen(hudView.superview);
+    return atan2(sin(angle), cos(angle));
+}
+
+static CGFloat placedAngle = 0.0;
+
+static void C9PlaceHUD(void) {
+    placedAngle = C9MissingAngle();
+    hudView.transform = CGAffineTransformMakeRotation(placedAngle);
+}
+
+// Keeps the HUD in the middle. UIKit lays this view out inside its rotation
+// animation, so the HUD turns on the spot instead of drifting to an edge.
+@interface C9HUDContainerView : UIView
+@end
+
+@implementation C9HUDContainerView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    hudView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+}
+@end
+
+@interface C9HUDController : UIViewController
+@end
+
+@implementation C9HUDController
+- (void)loadView {
+    self.view = [[C9HUDContainerView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.view.userInteractionEnabled = NO;
+}
+@end
+
+// While the HUD is up, the window and the app do not always turn at the same
+// moment. A difference is corrected only once it has lasted, so that the
+// system's own rotation is left alone.
+static NSTimer *angleTimer;
+static NSInteger angleOffTicks = 0;
+
+static void C9CheckAngle(void) {
+    CGFloat difference = C9MissingAngle() - placedAngle;
+    if (fabs(sin(difference / 2.0)) < 0.01) {
+        angleOffTicks = 0;
+        return;
+    }
+    if (++angleOffTicks < 4) return;
+    angleOffTicks = 0;
+    [UIView animateWithDuration:0.25 animations:^{ C9PlaceHUD(); }];
 }
 
 static BOOL C9PrepareHUD(void) {
-    if (!hudWindow) {
-        UIWindowScene *scene = C9MainScene();
+    UIWindowScene *scene = hudWindow.windowScene;
+    if (!scene || scene.activationState == UISceneActivationStateUnattached) {
+        scene = C9MainScene();
         if (!scene) return NO;
-        hudWindow = [[UIWindow alloc] initWithWindowScene:scene];
-        hudWindow.windowLevel = 10000.0;
-        hudWindow.userInteractionEnabled = NO;
-        hudWindow.backgroundColor = [UIColor clearColor];
-        hudWindow.rootViewController = [[UIViewController alloc] init];
-        hudWindow.rootViewController.view.userInteractionEnabled = NO;
-        hudView = [[C9VolumeHUDView alloc] initWithFrame:CGRectMake(0, 0, kHUDSize, kHUDSize)];
-        [hudWindow.rootViewController.view addSubview:hudView];
+        if (hudWindow) {
+            hudWindow.windowScene = scene;
+        } else {
+            hudWindow = [[UIWindow alloc] initWithWindowScene:scene];
+            hudWindow.windowLevel = 10000.0;
+            hudWindow.userInteractionEnabled = NO;
+            hudWindow.backgroundColor = [UIColor clearColor];
+            hudView = [[C9VolumeHUDView alloc] initWithFrame:CGRectMake(0, 0, kHUDSize, kHUDSize)];
+            hudWindow.rootViewController = [[C9HUDController alloc] init];
+            [hudWindow.rootViewController.view addSubview:hudView];
+        }
     }
-    // SpringBoard's windows stay in portrait while an app is turned sideways.
-    // The HUD is put in the middle of the screen and turned to match the app.
-    CGRect screen = UIScreen.mainScreen.bounds;
-    hudWindow.frame = screen;
-    hudView.transform = CGAffineTransformIdentity;
-    hudView.bounds = CGRectMake(0, 0, kHUDSize, kHUDSize);
-    hudView.center = CGPointMake(CGRectGetMidX(screen), CGRectGetMidY(screen));
-    hudView.transform = CGAffineTransformMakeRotation(C9ActiveRotation(hudWindow));
     return YES;
 }
 
 static void C9PresentHUD(void) {
-    if (hudWindow.hidden || hudView.alpha < 1.0) {
-        hudWindow.hidden = NO;
-        [UIView animateWithDuration:0.15 animations:^{ hudView.alpha = 1.0; }];
-    }
+    // The token changes first: stopping a fade runs its completion.
     NSUInteger token = ++showToken;
+    BOOL wasHidden = hudWindow.hidden;
+    if (wasHidden) {
+        [UIView performWithoutAnimation:^{
+            hudWindow.hidden = NO;
+            // Showing the window can turn it, so the angle is measured after.
+            [hudWindow layoutIfNeeded];
+            C9PlaceHUD();
+        }];
+        angleOffTicks = 0;
+        // Once more when SpringBoard is done with the window.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!hudWindow.hidden) [UIView performWithoutAnimation:^{ C9PlaceHUD(); }];
+        });
+    }
+    [hudView appear];
+    if (!angleTimer) {
+        angleTimer = [NSTimer timerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) { C9CheckAngle(); }];
+        [[NSRunLoop mainRunLoop] addTimer:angleTimer forMode:NSRunLoopCommonModes];
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kVisibleTime * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token != showToken) return;
-        [UIView animateWithDuration:0.3 animations:^{ hudView.alpha = 0.0; } completion:^(BOOL finished) {
-            if (token == showToken) hudWindow.hidden = YES;
+        [UIView animateWithDuration:kFadeTime delay:0.0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+            [hudView fade];
+        } completion:^(BOOL finished) {
+            if (token != showToken) return;
+            hudWindow.hidden = YES;
+            [angleTimer invalidate];
+            angleTimer = nil;
         }];
     });
 }
@@ -300,77 +405,40 @@ static void C9HideStockHUD(UIViewController *controller) {
 
 #pragma mark - Dynamic Island ringer indicator
 
-// iOS 17 shows the Ring/Silent state in the Dynamic Island (or at the top).
-// The classes behind it have changed names between versions, so they are
-// found at run time: every SpringBoard class with "Ringer" in its name. Their
-// methods that present something (activate..., present..., show...) are
-// skipped while the iOS 9 HUD replaces them, and their views stay hidden. What
-// was found is written to Documents/classic9-ringer-hooks.txt.
-static NSMutableArray<NSString *> *ringerHookLog;
-
-static BOOL C9SimpleArguments(Method method) {
-    unsigned int count = method_getNumberOfArguments(method);
-    if (count > 6) return NO;
-    for (unsigned int i = 2; i < count; i++) {
-        char type[16] = {0};
-        method_getArgumentType(method, i, type, sizeof(type));
-        if (!strchr("@qQiIlLBcCsSfd#:", type[0])) return NO;
+// iOS shows the Ring/Silent state in the Dynamic Island (SBRingerAlertElement)
+// or as a pill at the top (SBRingerHUDViewController). Both ask SBRingerControl
+// to be presented; that request is dropped while the iOS 9 HUD replaces them.
+// Nothing else is touched, so the switch in Settings works right away. The hooks
+// found are written to Documents/classic9-ringer-hooks.txt.
+static void C9DropWhileHidingRinger(const char *className, NSString *name, NSMutableArray<NSString *> *log) {
+    Class cls = objc_getClass(className);
+    SEL selector = NSSelectorFromString(name);
+    Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
+    // Only a method that takes one object or number and returns nothing.
+    char ret[8] = {0}, arg[8] = {0};
+    if (method) {
+        method_getReturnType(method, ret, sizeof(ret));
+        method_getArgumentType(method, 2, arg, sizeof(arg));
     }
-    char ret[16] = {0};
-    method_getReturnType(method, ret, sizeof(ret));
-    return ret[0] == 'v';
-}
-
-static void C9SkipWhenHidingRinger(Class cls, SEL selector) {
+    BOOL usable = method && method_getNumberOfArguments(method) == 3 && ret[0] == 'v' && arg[0] && strchr("@BcqQ", arg[0]);
+    [log addObject:[NSString stringWithFormat:@"%@  -[%s %@]", usable ? @"hooked " : @"missing", className, name]];
+    if (!usable) return;
     __block IMP original = NULL;
-    id block = ^(id me, long a, long b, long c, long d) {
+    id block = ^(id me, long argument) {
         if (hideIslandRinger) return;
-        ((void (*)(id, SEL, long, long, long, long))original)(me, selector, a, b, c, d);
+        ((void (*)(id, SEL, long))original)(me, selector, argument);
     };
     MSHookMessageEx(cls, selector, imp_implementationWithBlock(block), &original);
 }
 
-static void C9HideWhenHidingRinger(Class cls, SEL selector) {
-    __block IMP original = NULL;
-    id block = ^(id me, long a) {
-        ((void (*)(id, SEL, long))original)(me, selector, a);
-        if (!hideIslandRinger) return;
-        UIView *view = [me isKindOfClass:[UIViewController class]] ? [(UIViewController *)me viewIfLoaded] : (UIView *)me;
-        view.alpha = 0.0;
-    };
-    MSHookMessageEx(cls, selector, imp_implementationWithBlock(block), &original);
-}
-
-static void C9FindRingerIndicator(void) {
-    ringerHookLog = [NSMutableArray array];
-    unsigned int count = 0;
-    Class *classes = objc_copyClassList(&count);
-    for (unsigned int i = 0; i < count; i++) {
-        const char *name = class_getName(classes[i]);
-        if (!strstr(name, "Ringer") || strstr(name, "C9")) continue;
-        Class cls = classes[i];
-        BOOL isController = [cls isSubclassOfClass:[UIViewController class]];
-        BOOL isView = [cls isSubclassOfClass:[UIView class]];
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        for (unsigned int m = 0; m < methodCount; m++) {
-            SEL selector = method_getName(methods[m]);
-            const char *sel = sel_getName(selector);
-            const char *bare = sel[0] == '_' ? sel + 1 : sel;
-            BOOL presents = strncmp(bare, "activate", 8) == 0 || strncmp(bare, "present", 7) == 0 || strncmp(bare, "show", 4) == 0;
-            if (presents && C9SimpleArguments(methods[m])) {
-                C9SkipWhenHidingRinger(cls, selector);
-                [ringerHookLog addObject:[NSString stringWithFormat:@"skip  -[%s %s]", name, sel]];
-            } else if ((isController && strcmp(sel, "viewWillAppear:") == 0) || (isView && strcmp(sel, "didMoveToWindow") == 0)) {
-                C9HideWhenHidingRinger(cls, selector);
-                [ringerHookLog addObject:[NSString stringWithFormat:@"hide  -[%s %s]", name, sel]];
-            }
-        }
-        free(methods);
-    }
-    free(classes);
+static void C9HookRingerIndicator(void) {
+    NSMutableArray<NSString *> *log = [NSMutableArray array];
+    C9DropWhileHidingRinger("SBRingerControl", @"ringerAlertElementWantsToBePresented:", log);
+    C9DropWhileHidingRinger("SBRingerControl", @"ringerHUDViewControllerWantsToBePresented:", log);
+    C9DropWhileHidingRinger("SBRingerAlertElement", @"presentForMuteChange:", log);
+    C9DropWhileHidingRinger("SBRingerHUDViewController", @"presentForMuteChange:", log);
     NSString *text = [NSString stringWithFormat:@"classic9 ringer indicator hooks (iOS %@)\n%@\n",
-                      UIDevice.currentDevice.systemVersion, [ringerHookLog componentsJoinedByString:@"\n"]];
+                      UIDevice.currentDevice.systemVersion, [log componentsJoinedByString:@"\n"]];
     [text writeToFile:@"/var/mobile/Documents/classic9-ringer-hooks.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -435,7 +503,7 @@ static void C9FindRingerIndicator(void) {
     if (!C9IsSpringBoard()) return;
     C9VolumeReadSettings();
     %init(C9Volume);
-    C9FindRingerIndicator();
+    C9HookRingerIndicator();
 
     NSString *notification = @"AVSystemController_SystemVolumeDidChangeNotification";
     dispatch_async(dispatch_get_main_queue(), ^{

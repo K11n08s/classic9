@@ -108,62 +108,68 @@ UIImage *C9CallIcon(NSString *name, CGFloat size) {
 
 #pragma mark - Volume HUD
 
-// Measured from the iOS 9 HUD: a filled speaker and three thin waves around a
-// common center, the outer one as tall as the icon.
-UIImage *C9HUDSpeakerIcon(CGSize size, NSInteger waves) {
-    return C9Render(size, ^(CGFloat w, CGFloat h) {
+// Both icons are drawn over the whole HUD, with every number a fraction of its
+// side, as measured from screenshots of the iOS 9 HUD.
+
+// A filled speaker and three waves around one center.
+UIImage *C9HUDSpeakerIcon(CGFloat side, NSInteger waves) {
+    return C9Render(CGSizeMake(side, side), ^(CGFloat w, CGFloat h) {
         UIBezierPath *speaker = [UIBezierPath bezierPath];
-        [speaker moveToPoint:CGPointMake(0, h * 0.35)];
-        [speaker addLineToPoint:CGPointMake(w * 0.14, h * 0.35)];
-        [speaker addLineToPoint:CGPointMake(w * 0.40, h * 0.16)];
-        [speaker addLineToPoint:CGPointMake(w * 0.40, h * 0.84)];
-        [speaker addLineToPoint:CGPointMake(w * 0.14, h * 0.65)];
-        [speaker addLineToPoint:CGPointMake(0, h * 0.65)];
+        [speaker moveToPoint:CGPointMake(w * 0.2505, h * 0.461)];
+        [speaker addLineToPoint:CGPointMake(w * 0.3385, h * 0.461)];
+        [speaker addLineToPoint:CGPointMake(w * 0.443, h * 0.382)];
+        [speaker addLineToPoint:CGPointMake(w * 0.443, h * 0.659)];
+        [speaker addLineToPoint:CGPointMake(w * 0.3385, h * 0.580)];
+        [speaker addLineToPoint:CGPointMake(w * 0.2505, h * 0.580)];
         [speaker closePath];
         [speaker fill];
 
-        CGPoint c = CGPointMake(w * 0.42, h * 0.5);
-        CGFloat line = w * 0.035;
-        CGFloat radii[3] = {w * 0.16, w * 0.33, w * 0.55};
-        CGFloat halfHeights[3] = {h * 0.21, h * 0.36, h * 0.48};
+        CGPoint c = CGPointMake(w * 0.407, h * 0.5205);
+        const CGFloat radii[3] = {0.129, 0.219, 0.310};
+        const CGFloat degrees[3] = {41.4, 38.6, 38.8};
         for (NSInteger i = 0; i < MIN(waves, 3); i++) {
-            CGFloat r = radii[i];
-            CGFloat a = asin(MIN(0.98, halfHeights[i] / r));
-            UIBezierPath *wave = C9Line(line);
-            [wave addArcWithCenter:c radius:r startAngle:-a endAngle:a clockwise:YES];
+            CGFloat a = degrees[i] * M_PI / 180.0;
+            UIBezierPath *wave = C9Line(w * 0.0185);
+            [wave addArcWithCenter:c radius:w * radii[i] startAngle:-a endAngle:a clockwise:YES];
             [wave stroke];
         }
     });
 }
 
-UIImage *C9HUDBellIcon(CGSize size, BOOL silent) {
-    return C9Render(size, ^(CGFloat w, CGFloat h) {
-        CGFloat cx = w * 0.5;
-        UIBezierPath *bell = [UIBezierPath bezierPath];
-        [bell moveToPoint:CGPointMake(cx, h * 0.1)];
-        [bell addCurveToPoint:CGPointMake(w * 0.76, h * 0.4) controlPoint1:CGPointMake(w * 0.66, h * 0.1) controlPoint2:CGPointMake(w * 0.76, h * 0.22)];
-        [bell addLineToPoint:CGPointMake(w * 0.78, h * 0.62)];
-        [bell addLineToPoint:CGPointMake(w * 0.9, h * 0.76)];
-        [bell addLineToPoint:CGPointMake(w * 0.1, h * 0.76)];
-        [bell addLineToPoint:CGPointMake(w * 0.22, h * 0.62)];
-        [bell addLineToPoint:CGPointMake(w * 0.24, h * 0.4)];
-        [bell addCurveToPoint:CGPointMake(cx, h * 0.1) controlPoint1:CGPointMake(w * 0.24, h * 0.22) controlPoint2:CGPointMake(w * 0.34, h * 0.1)];
+// An outlined bell with a small knob on top and a filled clapper below.
+UIImage *C9HUDBellIcon(CGFloat side, BOOL silent) {
+    return C9Render(CGSizeMake(side, side), ^(CGFloat w, CGFloat h) {
+        CGPoint (^at)(CGFloat, CGFloat) = ^CGPoint(CGFloat x, CGFloat y) { return CGPointMake(w * x, h * y); };
+        UIBezierPath *bell = C9Line(w * 0.0175);
+        [bell moveToPoint:at(0.5, 0.313)];
+        [bell addCurveToPoint:at(0.634, 0.445) controlPoint1:at(0.580, 0.313) controlPoint2:at(0.634, 0.372)];
+        [bell addCurveToPoint:at(0.7115, 0.6885) controlPoint1:at(0.634, 0.560) controlPoint2:at(0.640, 0.622)];
+        [bell addLineToPoint:at(0.2885, 0.6885)];
+        [bell addCurveToPoint:at(0.366, 0.445) controlPoint1:at(0.360, 0.622) controlPoint2:at(0.366, 0.560)];
+        [bell addCurveToPoint:at(0.5, 0.313) controlPoint1:at(0.366, 0.372) controlPoint2:at(0.420, 0.313)];
         [bell closePath];
-        [bell fill];
-        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - w * 0.08, h * 0.78, w * 0.16, h * 0.12)] fill];
+        [bell stroke];
+
+        UIBezierPath *knob = C9Line(w * 0.031);
+        [knob moveToPoint:at(0.5, 0.295)];
+        [knob addLineToPoint:at(0.5, 0.311)];
+        [knob stroke];
+
+        UIBezierPath *clapper = [UIBezierPath bezierPath];
+        [clapper moveToPoint:at(0.4515, 0.711)];
+        [clapper addCurveToPoint:at(0.5, 0.755) controlPoint1:at(0.4515, 0.740) controlPoint2:at(0.475, 0.755)];
+        [clapper addCurveToPoint:at(0.5485, 0.711) controlPoint1:at(0.525, 0.755) controlPoint2:at(0.5485, 0.740)];
+        [clapper closePath];
+        [clapper fill];
+
         if (silent) {
             // Cut a gap around the slash, then draw it.
-            CGContextRef context = UIGraphicsGetCurrentContext();
-            CGContextSetBlendMode(context, kCGBlendModeClear);
-            UIBezierPath *gap = C9Line(w * 0.12);
-            [gap moveToPoint:CGPointMake(w * 0.12, h * 0.06)];
-            [gap addLineToPoint:CGPointMake(w * 0.88, h * 0.94)];
-            [gap stroke];
-            CGContextSetBlendMode(context, kCGBlendModeNormal);
-            UIBezierPath *slash = C9Line(w * 0.05);
-            [slash moveToPoint:CGPointMake(w * 0.12, h * 0.06)];
-            [slash addLineToPoint:CGPointMake(w * 0.88, h * 0.94)];
-            [slash stroke];
+            for (NSInteger pass = 0; pass < 2; pass++) {
+                UIBezierPath *slash = C9Line(w * (pass == 0 ? 0.052 : 0.0175));
+                [slash moveToPoint:at(0.325, 0.300)];
+                [slash addLineToPoint:at(0.655, 0.755)];
+                [slash strokeWithBlendMode:pass == 0 ? kCGBlendModeClear : kCGBlendModeNormal alpha:1.0];
+            }
         }
     });
 }
