@@ -34,7 +34,7 @@ static C9SlideView *slideView;
 
 static void C9SliderReadSettings(void) {
     double size = C9SettingDouble(@"sliderFontSize", 25.0);
-    sliderEnabled = C9SettingBool(@"sliderEnabled", YES);
+    sliderEnabled = C9TweakEnabled() && C9SettingBool(@"sliderEnabled", YES);
     showChevron = C9SettingBool(@"sliderShowChevron", YES);
     smartHiding = C9SettingBool(@"sliderAutoHide", YES);
     fontSize = (size >= 8.0 && size <= 80.0) ? size : 25.0;
@@ -122,11 +122,27 @@ static void C9SlideUnlock(CSScrollView *scrollView) {
 
 static C9SlideGesture *slideGesture;
 
+// Dragging the volume slider, or swiping a notification to open it, must not
+// unlock as well.
+static BOOL C9TouchBelongsToControl(UIView *view) {
+    Class volumeView = NSClassFromString(@"MPVolumeView");
+    Class notificationCell = NSClassFromString(@"NCNotificationListCell");
+    for (UIView *current = view; current && current != mainPage; current = current.superview) {
+        if ([current isKindOfClass:[UISlider class]]) return YES;
+        if (volumeView && [current isKindOfClass:volumeView]) return YES;
+        if (notificationCell && [current isKindOfClass:notificationCell]) return YES;
+    }
+    return NO;
+}
+
 static BOOL C9SlideAllowed(void) {
     return onLockScreen && sliderEnabled && !unlockPending && C9IsUILocked();
 }
 
 @implementation C9SlideGesture
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    return !C9TouchBelongsToControl(touch.view);
+}
 - (BOOL)gestureRecognizerShouldBegin:(UIPanGestureRecognizer *)pan {
     if (!C9SlideAllowed()) return NO;
     CGPoint velocity = [pan velocityInView:pan.view];
@@ -179,9 +195,34 @@ static void C9AttachSlideGesture(UIView *page) {
     objc_setAssociatedObject(page, kAttachedKey, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// Stock views hidden in favor of the slider, so they can come back when the
+// module is turned off.
+static NSHashTable<UIView *> *hiddenViews;
+
 static void C9HideView(UIView *view) {
+    if (!sliderEnabled || !view) return;
+    if (!hiddenViews) hiddenViews = [NSHashTable weakObjectsHashTable];
+    [hiddenViews addObject:view];
     view.alpha = 0.0;
     view.hidden = YES;
+}
+
+static void C9RestoreHiddenViews(void) {
+    for (UIView *view in hiddenViews) {
+        view.alpha = 1.0;
+        view.hidden = NO;
+        [view.superview setNeedsLayout];
+    }
+    [hiddenViews removeAllObjects];
+}
+
+// Applies the on/off switch to everything that is already on screen.
+static void C9SliderSettingsChanged(void) {
+    C9SliderReadSettings();
+    if (!sliderEnabled) C9RestoreHiddenViews();
+    C9SliderRefresh();
+    [mainPage.window setNeedsLayout];
+    if (coverSheet.isViewLoaded) [coverSheet.view setNeedsLayout];
 }
 
 %group C9Slider
@@ -198,7 +239,7 @@ static void C9HideView(UIView *view) {
 // The stock "Swipe up to open" hint is replaced by the slider.
 %hook SBUICallToActionLabel
 - (void)setText:(id)text forLanguage:(id)language animated:(BOOL)animated {
-    %orig(@"", language, animated);
+    %orig(sliderEnabled ? @"" : text, language, animated);
 }
 %end
 
@@ -206,7 +247,7 @@ static void C9HideView(UIView *view) {
 // by part of the screen width. The camera page lies to the right of the main
 // page, so pulling left never unlocks.
 static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
-    if (!onLockScreen || unlockPending || !mainPage) return;
+    if (!sliderEnabled || !onLockScreen || unlockPending || !mainPage) return;
     if (requireDrag && !scrollView.isDragging) return;
     CGFloat width = scrollView.bounds.size.width;
     if (width <= 0.0) return;
@@ -245,15 +286,16 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 %hook CSTodayContentView
 - (void)layoutSubviews {
     %orig;
-    self.hidden = onLockScreen;
-    self.alpha = onLockScreen ? 0.0 : 1.0;
+    BOOL empty = onLockScreen && sliderEnabled;
+    self.hidden = empty;
+    self.alpha = empty ? 0.0 : 1.0;
 }
 %end
 
 %hook CSTodayPageViewController
 - (void)aggregateAppearance:(CSAppearance *)appearance {
     %orig;
-    if (!onLockScreen || ![%c(CSComponent) respondsToSelector:@selector(dateView)]) return;
+    if (!sliderEnabled || !onLockScreen || ![%c(CSComponent) respondsToSelector:@selector(dateView)]) return;
     CSComponent *date = [%c(CSComponent) dateView];
     if ([date respondsToSelector:@selector(hidden:)]) date = [date hidden:YES];
     if ([appearance respondsToSelector:@selector(addComponent:)]) [appearance addComponent:date];
@@ -288,7 +330,7 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 // an unlock kept the cover sheet blur over the home screen for over a second.
 %hook CSViewController
 - (BOOL)isPasscodeLockVisible {
-    return (onLockScreen && C9IsUILocked()) ? YES : %orig;
+    return (sliderEnabled && onLockScreen && C9IsUILocked()) ? YES : %orig;
 }
 %end
 
@@ -296,13 +338,14 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 %hook SBUIPasscodeLockNumberPad
 - (void)_cancelButtonHit {
     %orig;
-    C9ShowMainPage(YES);
+    if (sliderEnabled) C9ShowMainPage(YES);
 }
 %end
 
 %hook SBPasscodeEntryTransientOverlayViewController
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
+    if (!sliderEnabled) return;
     CSCoverSheetViewController *controller = coverSheet;
     BOOL authenticated = [controller respondsToSelector:@selector(isAuthenticated)] && controller.authenticated;
     if (authenticated && C9IsUILocked()) C9RequestUnlock();
@@ -332,10 +375,10 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 // The widgets page must stay reachable while locked, since it is the unlock target.
 %hook SBMainDisplayPolicyAggregator
 - (BOOL)_allowsCapabilityLockScreenTodayViewWithExplanation:(id *)explanation {
-    return YES;
+    return sliderEnabled ? YES : %orig;
 }
 - (BOOL)_allowsCapabilityTodayViewWithExplanation:(id *)explanation {
-    return YES;
+    return sliderEnabled ? YES : %orig;
 }
 %end
 
@@ -346,15 +389,15 @@ static void C9SliderDisplayChanged(CFNotificationCenterRef center, void *observe
 }
 
 %ctor {
-    if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"sliderEnabled", YES)) return;
+    // Always hooked: every hook checks the switch, so it works without a respring.
+    if (!C9IsSpringBoard()) return;
     C9SliderReadSettings();
     C9StartNotificationTracker();
     %init(C9Slider);
 
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-        C9SliderReadSettings();
-        C9SliderRefresh();
+        C9SliderSettingsChanged();
     }];
     [center addObserverForName:C9NotificationVisibilityDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9SliderRefresh();

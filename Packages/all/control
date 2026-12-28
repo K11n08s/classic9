@@ -1,6 +1,6 @@
 Package: com.classic9
 Name: classic9
-Version: 2.8.7
+Version: 2.8.9
 Architecture: iphoneos-arm64
 Description: The iOS 9 experience for iOS 15-17: slide to unlock, clock, notifications, passcode keypad, music player, lock sound, call screen, Siri and volume HUD. All modules in one package.
 Maintainer: classic9

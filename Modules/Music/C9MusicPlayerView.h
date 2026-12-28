@@ -13,6 +13,8 @@ typedef NS_ENUM(NSInteger, C9MusicCommand) {
 @property (nonatomic, copy) void (^commandHandler)(C9MusicCommand command);
 @property (nonatomic, assign) BOOL showsArtwork;
 @property (nonatomic, assign) BOOL showsVolume;
+// Bottom edge of the controls (above the artwork) in the view's own coordinates.
+@property (nonatomic, readonly) CGFloat controlsBottom;
 
 - (void)setTitle:(NSString *)title artist:(NSString *)artist album:(NSString *)album;
 - (void)setArtwork:(UIImage *)artwork;

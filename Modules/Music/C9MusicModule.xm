@@ -5,6 +5,7 @@
 
 #import "C9Core.h"
 #import "C9MusicPlayerView.h"
+#import <notify.h>
 
 extern "C" {
     void MRMediaRemoteRegisterForNowPlayingNotifications(dispatch_queue_t queue);
@@ -43,6 +44,8 @@ static NSTimeInterval elapsedAtTimestamp = 0;
 static NSDate *timestamp;
 static double playbackRate = 0;
 static NSData *artworkData;
+static UIImage *artworkImage;
+static BOOL screenOn = YES;
 
 static void C9MusicReadSettings(void) {
     showArtwork = C9SettingBool(@"musicShowArtwork", YES);
@@ -75,6 +78,28 @@ static void C9UpdateProgress(void) {
 
 static void C9UpdateStockPlayer(UIView *root);
 
+// Tells the Notifications module, which may live in another package, where the
+// player ends. Without a player the object is nil.
+static void C9AnnouncePlayer(BOOL shown) {
+    static CGFloat lastBottom = -1.0;
+    CGFloat bottom = shown ? player.controlsBottom : 0.0;
+    if (bottom == lastBottom) return;
+    lastBottom = bottom;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"C9MusicPlayerDidChangeNotification"
+                                                        object:shown ? player : nil
+                                                      userInfo:@{@"bottom": @(bottom)}];
+}
+
+// iOS 9 dropped the artwork while notifications were listed.
+static void C9UpdateArtworkVisibility(void) {
+    player.showsArtwork = showArtwork && !C9NotificationsAreVisible();
+}
+
+static void C9StopProgressTimer(void) {
+    [progressTimer invalidate];
+    progressTimer = nil;
+}
+
 static void C9MusicRefresh(void) {
     CSMainPageView *page = mainPage;
     if (!page) return;
@@ -95,18 +120,18 @@ static void C9MusicRefresh(void) {
     if (!show) {
         [player removeFromSuperview];
         [backdrop removeFromSuperview];
-        [progressTimer invalidate];
-        progressTimer = nil;
+        C9StopProgressTimer();
         if (hideClock) C9SetClockHidden(NO);
+        C9AnnouncePlayer(NO);
         return;
     }
 
     backdrop.frame = page.bounds;
     player.frame = page.bounds;
-    player.showsArtwork = showArtwork;
+    C9UpdateArtworkVisibility();
     player.showsVolume = showVolume;
     [player setPlaying:isPlaying];
-    [player setArtwork:artworkData ? [UIImage imageWithData:artworkData] : nil];
+    [player setArtwork:artworkImage];
 
     if (blurBackground) {
         if (backdrop.superview != page) [page insertSubview:backdrop atIndex:0];
@@ -117,16 +142,21 @@ static void C9MusicRefresh(void) {
     [player setNeedsLayout];
     C9SetClockHidden(hideClock);
 
+    C9AnnouncePlayer(YES);
+
+    // The timer only runs while the player can be seen.
     C9UpdateProgress();
-    if (isPlaying && !progressTimer) {
+    if (isPlaying && screenOn && !progressTimer) {
         progressTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+            if (!player.window || !C9PlayerShouldShow()) {
+                C9StopProgressTimer();
+                return;
+            }
             C9UpdateProgress();
-            UIView *window = mainPage.window;
-            if (window) C9UpdateStockPlayer(window);
+            C9AnnouncePlayer(YES);
         }];
-    } else if (!isPlaying) {
-        [progressTimer invalidate];
-        progressTimer = nil;
+    } else if (!isPlaying || !screenOn) {
+        C9StopProgressTimer();
     }
 }
 
@@ -208,7 +238,12 @@ static void C9FetchNowPlaying(void) {
         timestamp = [stamp isKindOfClass:[NSDate class]] ? stamp : [NSDate date];
         playbackRate = [info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoPlaybackRate] doubleValue];
         id artwork = info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoArtworkData];
-        artworkData = [artwork isKindOfClass:[NSData class]] ? artwork : nil;
+        NSData *newArtwork = [artwork isKindOfClass:[NSData class]] ? artwork : nil;
+        // Decoded once per track, not on every play or pause.
+        if (newArtwork != artworkData && ![newArtwork isEqualToData:artworkData]) {
+            artworkData = newArtwork;
+            artworkImage = newArtwork ? [UIImage imageWithData:newArtwork] : nil;
+        }
 
         [player setTitle:title
                   artist:[info[(__bridge NSString *)kMRMediaRemoteNowPlayingInfoArtist] description]
@@ -231,6 +266,7 @@ static void C9FetchNowPlaying(void) {
         player.frame = self.bounds;
         backdrop.frame = self.bounds;
         [self bringSubviewToFront:player];
+        if (C9PlayerShouldShow()) C9AnnouncePlayer(YES); // the safe area is known now
     }
 }
 %end
@@ -253,6 +289,8 @@ static void C9FetchNowPlaying(void) {
 %hook CSCoverSheetViewController
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
+    // Drops a player left over from before the unlock right away.
+    C9MusicRefresh();
     C9FetchNowPlaying();
 }
 - (void)viewDidLayoutSubviews {
@@ -263,13 +301,10 @@ static void C9FetchNowPlaying(void) {
 
 %end
 
-static void C9MusicDisplayChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{ C9FetchNowPlaying(); });
-}
-
 %ctor {
     if (!C9IsSpringBoard() || !C9TweakEnabled() || !C9SettingBool(@"musicEnabled", YES)) return;
     C9MusicReadSettings();
+    C9StartNotificationTracker();
     %init(C9Music);
 
     MRMediaRemoteRegisterForNowPlayingNotifications(dispatch_get_main_queue());
@@ -285,6 +320,15 @@ static void C9MusicDisplayChanged(CFNotificationCenterRef center, void *observer
         C9MusicReadSettings();
         C9MusicRefresh();
     }];
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, C9MusicDisplayChanged,
-                                    CFSTR("com.apple.iokit.hid.displayStatus"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    [center addObserverForName:C9NotificationVisibilityDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        C9UpdateArtworkVisibility();
+    }];
+    int token = 0;
+    notify_register_dispatch("com.apple.iokit.hid.displayStatus", &token, dispatch_get_main_queue(), ^(int changed) {
+        uint64_t state = 1;
+        if (notify_get_state(changed, &state) != NOTIFY_STATUS_OK) state = 1;
+        screenOn = state != 0;
+        if (screenOn) C9FetchNowPlaying();
+        else C9StopProgressTimer();
+    });
 }

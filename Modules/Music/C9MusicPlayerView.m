@@ -1,11 +1,104 @@
 #import "C9MusicPlayerView.h"
 #import <MediaPlayer/MediaPlayer.h>
+#import <rootless.h>
 
 static const CGFloat kSideMargin = 24.0;
 static const CGFloat kTopOffset = 16.0;
 static const CGFloat kSliderReserve = 150.0; // space kept free for "slide to unlock"
 
+// Glyph sizes measured on the iOS 9.3.5 lock screen player.
+static const CGSize kPlaySize = {27.0, 33.0};
+static const CGSize kPauseSize = {21.0, 26.0};
+static const CGSize kSkipSize = {28.0, 18.0};
+static const CGFloat kThumbSize = 15.0;
+static const CGFloat kVolumeIconGap = 10.0;
+
+static void C9FillTriangle(CGFloat left, CGFloat right, CGFloat height) {
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(left, 0.0)];
+    [path addLineToPoint:CGPointMake(right, height / 2.0)];
+    [path addLineToPoint:CGPointMake(left, height)];
+    [path closePath];
+    [path fill];
+}
+
+// Images are 3x PNGs named play, pause, forward, rewind, volume-min, volume-max
+// and volume-thumb. They are taken from
+//   /var/mobile/Library/classic9/Music/                              (your own)
+//   /var/jb/Library/Application Support/classic9/iOS9/Music/  (the iOS 9 originals)
+// in that order. Without an image, nil is returned and the glyph is drawn in code.
+static UIImage *C9ImageFile(NSString *name) {
+    NSArray<NSString *> *folders = @[@"/var/mobile/Library/classic9/Music",
+                                     ROOT_PATH_NS(@"/Library/Application Support/classic9/iOS9/Music")];
+    for (NSString *folder in folders) {
+        NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/%@.png", folder, name]];
+        UIImage *image = data ? [UIImage imageWithData:data scale:3.0] : nil;
+        if (image) return image;
+    }
+    return nil;
+}
+
+static UIImage *C9TransportGlyph(NSString *name, CGSize size, void (^draw)(void)) {
+    UIImage *custom = C9ImageFile(name);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *image = custom ?: [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor whiteColor] setFill];
+        draw();
+    }];
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *C9PlayGlyph(void) {
+    return C9TransportGlyph(@"play", kPlaySize, ^{ C9FillTriangle(0.0, kPlaySize.width, kPlaySize.height); });
+}
+
+static UIImage *C9PauseGlyph(void) {
+    return C9TransportGlyph(@"pause", kPauseSize, ^{
+        CGFloat bar = kPauseSize.width / 3.0;
+        UIRectFill(CGRectMake(0.0, 0.0, bar, kPauseSize.height));
+        UIRectFill(CGRectMake(bar * 2.0, 0.0, bar, kPauseSize.height));
+    });
+}
+
+static UIImage *C9ForwardGlyph(void) {
+    return C9TransportGlyph(@"forward", kSkipSize, ^{
+        CGFloat half = kSkipSize.width / 2.0;
+        C9FillTriangle(0.0, half, kSkipSize.height);
+        C9FillTriangle(half, kSkipSize.width, kSkipSize.height);
+    });
+}
+
+static UIImage *C9RewindGlyph(void) {
+    return C9TransportGlyph(@"rewind", kSkipSize, ^{
+        CGFloat half = kSkipSize.width / 2.0;
+        C9FillTriangle(half, 0.0, kSkipSize.height);
+        C9FillTriangle(kSkipSize.width, half, kSkipSize.height);
+    });
+}
+
+static UIImage *C9VolumeIcon(NSString *name, NSString *symbol) {
+    UIImage *image = C9ImageFile(name);
+    if (!image) {
+        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:11.0 weight:UIImageSymbolWeightRegular];
+        image = [UIImage systemImageNamed:symbol withConfiguration:config];
+    }
+    return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static UIImage *C9VolumeThumb(void) {
+    UIImage *custom = C9ImageFile(@"volume-thumb");
+    if (custom) return custom;
+    CGSize size = CGSizeMake(kThumbSize, kThumbSize);
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor whiteColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, size.width, size.height)] fill];
+    }];
+}
+
 @interface C9MusicPlayerView ()
+@property (nonatomic, strong) UIImage *playImage;
+@property (nonatomic, strong) UIImage *pauseImage;
 @property (nonatomic, strong) UIView *trackBar;
 @property (nonatomic, strong) UIView *trackFill;
 @property (nonatomic, strong) UILabel *elapsedLabel;
@@ -16,6 +109,8 @@ static const CGFloat kSliderReserve = 150.0; // space kept free for "slide to un
 @property (nonatomic, strong) UIButton *playButton;
 @property (nonatomic, strong) UIButton *nextButton;
 @property (nonatomic, strong) MPVolumeView *volumeView;
+@property (nonatomic, strong) UIImageView *quietIcon;
+@property (nonatomic, strong) UIImageView *loudIcon;
 @property (nonatomic, strong) UIImageView *artworkView;
 @property (nonatomic, assign) CGFloat progress;
 @end
@@ -43,13 +138,22 @@ static const CGFloat kSliderReserve = 150.0; // space kept free for "slide to un
         _detailLabel = [self labelWithSize:15 weight:UIFontWeightRegular alpha:0.75];
         _detailLabel.textAlignment = NSTextAlignmentCenter;
 
-        _previousButton = [self buttonWithSymbol:@"backward.fill" size:26 action:@selector(previousTapped)];
-        _playButton = [self buttonWithSymbol:@"play.fill" size:34 action:@selector(playTapped)];
-        _nextButton = [self buttonWithSymbol:@"forward.fill" size:26 action:@selector(nextTapped)];
+        _previousButton = [self buttonWithImage:C9RewindGlyph() action:@selector(previousTapped)];
+        _playImage = C9PlayGlyph();
+        _pauseImage = C9PauseGlyph();
+        _playButton = [self buttonWithImage:_playImage action:@selector(playTapped)];
+        _nextButton = [self buttonWithImage:C9ForwardGlyph() action:@selector(nextTapped)];
 
         _volumeView = [[MPVolumeView alloc] init];
         _volumeView.tintColor = [UIColor whiteColor];
+        [_volumeView setVolumeThumbImage:C9VolumeThumb() forState:UIControlStateNormal];
         [self addSubview:_volumeView];
+        _quietIcon = [[UIImageView alloc] initWithImage:C9VolumeIcon(@"volume-min", @"speaker.fill")];
+        _loudIcon = [[UIImageView alloc] initWithImage:C9VolumeIcon(@"volume-max", @"speaker.wave.3.fill")];
+        for (UIImageView *icon in @[_quietIcon, _loudIcon]) {
+            icon.tintColor = [UIColor whiteColor];
+            [self addSubview:icon];
+        }
 
         _artworkView = [[UIImageView alloc] init];
         _artworkView.contentMode = UIViewContentModeScaleAspectFill;
@@ -70,10 +174,9 @@ static const CGFloat kSliderReserve = 150.0; // space kept free for "slide to un
     return label;
 }
 
-- (UIButton *)buttonWithSymbol:(NSString *)symbol size:(CGFloat)size action:(SEL)action {
+- (UIButton *)buttonWithImage:(UIImage *)image action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightRegular];
-    [button setImage:[UIImage systemImageNamed:symbol withConfiguration:config] forState:UIControlStateNormal];
+    [button setImage:image forState:UIControlStateNormal];
     button.tintColor = [UIColor whiteColor];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:button];
@@ -98,8 +201,7 @@ static const CGFloat kSliderReserve = 150.0; // space kept free for "slide to un
 }
 
 - (void)setPlaying:(BOOL)playing {
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:34 weight:UIImageSymbolWeightRegular];
-    [self.playButton setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill" withConfiguration:config] forState:UIControlStateNormal];
+    [self.playButton setImage:playing ? self.pauseImage : self.playImage forState:UIControlStateNormal];
 }
 
 static NSString *C9FormatTime(NSTimeInterval seconds) {
@@ -121,7 +223,25 @@ static NSString *C9FormatTime(NSTimeInterval seconds) {
     [self setNeedsLayout];
 }
 
+- (void)setShowsArtwork:(BOOL)shows {
+    if (_showsArtwork == shows) return;
+    _showsArtwork = shows;
+    [self setNeedsLayout];
+}
+
+- (void)setShowsVolume:(BOOL)shows {
+    if (_showsVolume == shows) return;
+    _showsVolume = shows;
+    [self setNeedsLayout];
+}
+
 #pragma mark - Layout
+
+// Same steps as layoutSubviews, without the artwork.
+- (CGFloat)controlsBottom {
+    CGFloat bottom = self.safeAreaInsets.top + kTopOffset + 7.0 + 21.0 + 23.0 + 30.0 + 56.0 + 8.0;
+    return self.showsVolume ? bottom + 34.0 : bottom;
+}
 
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -149,8 +269,21 @@ static NSString *C9FormatTime(NSTimeInterval seconds) {
     y += buttonSize + 8.0;
 
     self.volumeView.hidden = !self.showsVolume;
+    self.quietIcon.hidden = !self.showsVolume;
+    self.loudIcon.hidden = !self.showsVolume;
     if (self.showsVolume) {
-        self.volumeView.frame = CGRectMake(kSideMargin, y, inner, 34.0);
+        // The slider runs between the two speaker icons.
+        CGSize quiet = self.quietIcon.image.size, loud = self.loudIcon.image.size;
+        CGFloat left = kSideMargin + quiet.width + kVolumeIconGap;
+        CGFloat right = width - kSideMargin - loud.width - kVolumeIconGap;
+        self.volumeView.frame = CGRectMake(left, y, right - left, 34.0);
+        // MPVolumeView places its slider itself, so follow the real one.
+        CGFloat middle = y + 17.0;
+        for (UIView *subview in self.volumeView.subviews) {
+            if ([subview isKindOfClass:[UISlider class]] && subview.bounds.size.height > 0.0) middle = y + CGRectGetMidY(subview.frame);
+        }
+        self.quietIcon.frame = CGRectMake(kSideMargin, middle - quiet.height / 2.0, quiet.width, quiet.height);
+        self.loudIcon.frame = CGRectMake(width - kSideMargin - loud.width, middle - loud.height / 2.0, loud.width, loud.height);
         y += 46.0;
     }
 
