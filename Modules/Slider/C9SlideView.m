@@ -5,6 +5,7 @@ static const CGFloat kReferenceScreenWidth = 375.0;
 static const CGFloat kBaseTextAlpha = 0.65;    // resting text opacity
 static const CGFloat kChevronHeightRatio = 0.8;  // chevron point size relative to font size
 static const CGFloat kChevronGapRatio = 0.35;    // gap between chevron and text relative to font size
+static const CGFloat kSideMargin = 24.0;         // longer texts shrink to keep this much free
 static const CFTimeInterval kGlintDuration = 2.6;
 static NSString *const kGlintAnimationKey = @"c9Glint";
 
@@ -75,28 +76,30 @@ static NSString *const kGlintAnimationKey = @"c9Glint";
 
 - (void)applyText:(NSString *)text fontSize:(CGFloat)fontSize color:(UIColor *)color showChevron:(BOOL)showChevron {
     if (fontSize > 0) self.baseFontSize = fontSize;
-    NSString *finalText = text.length ? text : @"slide to unlock";
+    NSString *finalText = text ?: @"";
     UIColor *textColor = color ?: [UIColor whiteColor];
-    CGFloat size = [self scaledFontSize];
-    UIFont *font = [UIFont systemFontOfSize:size weight:UIFontWeightRegular];
-    UIImage *chevron = [self chevronImageForFontSize:size];
-
     self.chevronVisible = showChevron;
 
     self.baseLabel.text = finalText;
-    self.baseLabel.font = font;
     self.baseLabel.textColor = textColor;
-    self.baseChevron.image = chevron;
     self.baseChevron.tintColor = textColor;
     self.baseContent.alpha = kBaseTextAlpha;
 
     self.glintLabel.text = finalText;
-    self.glintLabel.font = font;
     self.glintLabel.textColor = [UIColor whiteColor];
-    self.glintChevron.image = chevron;
     self.glintChevron.tintColor = [UIColor whiteColor];
 
     [self setNeedsLayout];
+}
+
+- (void)useFontSize:(CGFloat)size {
+    if (self.baseLabel.font.pointSize == size && self.baseChevron.image) return;
+    UIFont *font = [UIFont systemFontOfSize:size weight:UIFontWeightRegular];
+    UIImage *chevron = [self chevronImageForFontSize:size];
+    self.baseLabel.font = font;
+    self.glintLabel.font = font;
+    self.baseChevron.image = chevron;
+    self.glintChevron.image = chevron;
 }
 
 #pragma mark - Layout
@@ -105,7 +108,16 @@ static NSString *const kGlintAnimationKey = @"c9Glint";
     [super layoutSubviews];
 
     CGFloat size = [self scaledFontSize];
+    [self useFontSize:size];
     [self.baseLabel sizeToFit];
+    CGFloat extra = self.chevronVisible ? self.baseChevron.image.size.width + size * kChevronGapRatio : 0.0;
+    CGFloat available = self.bounds.size.width - 2.0 * kSideMargin;
+    CGFloat needed = self.baseLabel.bounds.size.width + extra;
+    if (available > 0.0 && needed > available) {
+        size = floor(size * available / needed);
+        [self useFontSize:size];
+        [self.baseLabel sizeToFit];
+    }
     CGSize textSize = self.baseLabel.bounds.size;
     CGSize chevronSize = self.chevronVisible ? self.baseChevron.image.size : CGSizeZero;
     CGFloat gap = self.chevronVisible ? round(size * kChevronGapRatio) : 0.0;

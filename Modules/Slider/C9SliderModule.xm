@@ -10,12 +10,29 @@
 #import "C9Core.h"
 #import <objc/runtime.h>
 #import "C9SlideView.h"
+#import "C9SliderText.h"
+
+@interface SBUIPasscodeLockViewFactory : NSObject
++ (UIView *)passcodeLockViewForUsersCurrentStyle;
+@end
+@interface SBUIPasscodeLockViewBase : UIView
+- (void)setUsesBiometricPresentation:(BOOL)uses;
+- (void)setBackgroundAlpha:(double)alpha;
+- (void)setKeypadVisible:(BOOL)visible animated:(BOOL)animated;
+@end
+@interface CSPasscodeViewController : UIViewController
+@end
+@interface SBPasscodeEntryTransientOverlayViewController : UIViewController
+@end
 
 // Slider center measured from the bottom, as a fraction of the screen height.
 static const CGFloat kSliderCenterFromBottom = 0.12;
 static const CGFloat kSliderBandHeight = 120.0;
 // How far (fraction of the screen width) the lock screen must be dragged to unlock.
 static const CGFloat kUnlockDistance = 0.25;
+// A flick unlocks from a shorter distance (points, points per second).
+static const CGFloat kFlickDistance = 30.0;
+static const CGFloat kFlickVelocity = 500.0;
 
 static BOOL sliderEnabled;
 static BOOL showChevron;
@@ -38,11 +55,18 @@ static void C9SliderReadSettings(void) {
     showChevron = C9SettingBool(@"sliderShowChevron", YES);
     smartHiding = C9SettingBool(@"sliderAutoHide", YES);
     fontSize = (size >= 8.0 && size <= 80.0) ? size : 25.0;
-    sliderText = C9SettingString(@"sliderText", @"slide to unlock");
+    // Empty, or still the old English default: the device language.
+    sliderText = C9SettingString(@"sliderText", @"");
+    if (!sliderText.length || [sliderText isEqualToString:@"slide to unlock"]) sliderText = C9LocalizedSliderText();
     sliderColor = C9ColorFromHex(C9SettingString(@"sliderColor", @"#FFFFFF"), [UIColor whiteColor]);
 }
 
 #pragma mark - Slider placement
+
+static void C9SlideContentTo(CGFloat x, NSTimeInterval duration);
+static BOOL passcodeShowing = NO;
+static void C9DropKeypad(BOOL fade);
+static BOOL C9DeviceAuthenticated(void);
 
 static void C9SliderRefresh(void) {
     CSMainPageView *page = mainPage;
@@ -59,7 +83,6 @@ static void C9SliderRefresh(void) {
     if (slideView.superview != page) [page addSubview:slideView];
     CGFloat height = page.bounds.size.height;
     CGFloat centerY = height * (1.0 - kSliderCenterFromBottom);
-    // bounds and center, not frame: the label may be moved by a swipe right now.
     slideView.bounds = CGRectMake(0, 0, page.bounds.size.width, kSliderBandHeight);
     slideView.center = CGPointMake(page.bounds.size.width / 2.0, round(centerY));
     [slideView applyText:sliderText fontSize:fontSize color:sliderColor showChevron:showChevron];
@@ -74,6 +97,17 @@ static void C9SetOnLockScreen(BOOL locked) {
     if (onLockScreen == locked) return;
     onLockScreen = locked;
     C9SliderRefresh();
+    // Everything goes back into place out of sight: on locking at once, after an
+    // unlock when the lock screen has gone.
+    if (locked) {
+        C9SlideContentTo(0.0, 0.0);
+    } else {
+        passcodeShowing = NO;
+        C9DropKeypad(YES);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            C9SlideContentTo(0.0, 0.0);
+        });
+    }
 }
 
 static void C9RequestUnlock(void) {
@@ -115,22 +149,256 @@ static void C9SlideUnlock(CSScrollView *scrollView) {
 #pragma mark - Swipe
 
 // The swipe is read by a gesture of its own on the main lock screen page, so it
-// does not depend on how the system pager scrolls. A swipe to the right moves
-// the label along with the finger and unlocks past a quarter of the screen.
+// does not depend on how the system pager scrolls. As on iOS 9 the label, the
+// clock, the date and the notifications follow the finger. Letting go past a
+// quarter of the screen, or with a flick, carries them off the screen and
+// unlocks; otherwise they spring back.
+
+// Views whose contents are moved. The offset is set as their sublayerTransform:
+// it is no part of any frame, so the system's (and the Clock module's) layout
+// is not disturbed by it.
+static NSHashTable<UIView *> *slidingViews;
+static CGFloat slideOffset = 0.0;
+
+static void C9FindSlidingViews(void) {
+    slidingViews = [NSHashTable weakObjectsHashTable];
+    UIView *page = mainPage;
+    if (!page) return;
+    [slidingViews addObject:page];
+    if (!page.window) return;
+    // The clock and the notifications, unless they are part of the page.
+    NSArray<NSString *> *names = @[@"CSProminentDisplayView", @"SBFLockScreenDateView", @"NCNotificationListView"];
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:page.window];
+    for (NSUInteger index = 0; index < queue.count && index < 2000; index++) {
+        UIView *view = queue[index];
+        if (view == page) continue;
+        BOOL found = NO;
+        for (NSString *name in names) {
+            Class cls = NSClassFromString(name);
+            if (cls && [view isKindOfClass:cls]) found = YES;
+        }
+        if (found) [slidingViews addObject:view];
+        else [queue addObjectsFromArray:view.subviews];
+    }
+}
+
+// Moves everything to `x` points right of its place.
+static void C9SlideContentTo(CGFloat x, NSTimeInterval duration) {
+    slideOffset = x;
+    CATransform3D transform = CATransform3DMakeTranslation(x, 0.0, 0.0);
+    for (UIView *view in slidingViews.allObjects) {
+        CALayer *layer = view.layer;
+        CALayer *shown = layer.presentationLayer ?: layer;
+        CATransform3D from = shown.sublayerTransform;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [layer removeAnimationForKey:@"c9Slide"];
+        layer.sublayerTransform = transform;
+        if (duration > 0.0) {
+            CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"sublayerTransform"];
+            animation.fromValue = [NSValue valueWithCATransform3D:from];
+            animation.toValue = [NSValue valueWithCATransform3D:transform];
+            animation.duration = duration;
+            animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [layer addAnimation:animation forKey:@"c9Slide"];
+        }
+        [CATransaction commit];
+    }
+}
+
+#pragma mark - Passcode screen sliding in
+
+// On iOS 9 the passcode screen was the page on the left and came in with the
+// finger. iOS 17 only shows its passcode screen once an unlock is requested, and
+// fades it in. So a second, inert keypad of the same kind lies one screen to the
+// left and moves along with everything else. The real one appears in the same
+// place, kept invisible by an empty mask (which does not block touches) until
+// its keypad is ready; then the two change places. On Cancel it is the other way
+// around.
+static UIView *keypadStage;   // covers the window, passes touches through
+static UIView *keypadCopy;
+static __weak UIView *realPasscode;
+
+static BOOL C9DeviceAuthenticated(void) {
+    CSCoverSheetViewController *controller = coverSheet;
+    return [controller respondsToSelector:@selector(isAuthenticated)] && controller.authenticated;
+}
+
+static UIView *C9FindSubview(UIView *root, NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (!cls || !root) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    for (NSUInteger index = 0; index < queue.count && index < 400; index++) {
+        if ([queue[index] isKindOfClass:cls]) return queue[index];
+        [queue addObjectsFromArray:queue[index].subviews];
+    }
+    return nil;
+}
+
+static void C9MakeKeypad(void) {
+    if (keypadCopy || !sliderEnabled) return;
+    Class factory = NSClassFromString(@"SBUIPasscodeLockViewFactory");
+    if (![factory respondsToSelector:@selector(passcodeLockViewForUsersCurrentStyle)]) return;
+    UIView *view = nil;
+    @try {
+        view = [factory passcodeLockViewForUsersCurrentStyle];
+        // Only numeric keypads: a keyboard cannot be shown ahead of time.
+        Class keypadClass = NSClassFromString(@"SBUIPasscodeLockViewWithKeypad");
+        if (!keypadClass || ![view isKindOfClass:keypadClass]) return;
+        SBUIPasscodeLockViewBase *lockView = (SBUIPasscodeLockViewBase *)view;
+        if ([lockView respondsToSelector:@selector(setUsesBiometricPresentation:)]) [lockView setUsesBiometricPresentation:NO];
+        if ([lockView respondsToSelector:@selector(setBackgroundAlpha:)]) [lockView setBackgroundAlpha:0.0];
+        if ([lockView respondsToSelector:@selector(setKeypadVisible:animated:)]) [lockView setKeypadVisible:YES animated:NO];
+    } @catch (NSException *exception) {
+        return;
+    }
+    view.userInteractionEnabled = NO;
+    keypadCopy = view;
+}
+
+// Puts the copy one screen to the left. Not when Face ID already knows the
+// user: then the home screen comes next, not the keypad.
+static void C9PlaceKeypad(void) {
+    UIWindow *window = mainPage.window;
+    if (!window || C9DeviceAuthenticated()) {
+        keypadStage.hidden = YES;
+        return;
+    }
+    C9MakeKeypad();
+    if (!keypadCopy) return;
+    if (!keypadStage) {
+        keypadStage = [[UIView alloc] init];
+        keypadStage.userInteractionEnabled = NO;
+        keypadStage.accessibilityElementsHidden = YES;
+    }
+    CGSize size = window.bounds.size;
+    keypadStage.frame = window.bounds;
+    keypadStage.alpha = 1.0;
+    keypadStage.hidden = NO;
+    if (keypadStage.superview != window) [window addSubview:keypadStage];
+    [window bringSubviewToFront:keypadStage];
+    if (keypadCopy.superview != keypadStage) [keypadStage addSubview:keypadCopy];
+    keypadCopy.frame = CGRectMake(-size.width, 0.0, size.width, size.height);
+    [keypadCopy layoutIfNeeded];
+    [slidingViews addObject:keypadStage];
+}
+
+static void C9ShowRealPasscode(void) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    realPasscode.layer.mask = nil;
+    keypadStage.hidden = YES;
+    [CATransaction commit];
+}
+
+// Throws the copy away, so a changed passcode type or language is picked up.
+static void C9DropKeypad(BOOL fade) {
+    realPasscode.layer.mask = nil;
+    UIView *stage = keypadStage;
+    keypadStage = nil;
+    keypadCopy = nil;
+    if (!stage) return;
+    if (!fade || stage.hidden) {
+        [stage removeFromSuperview];
+        return;
+    }
+    [UIView animateWithDuration:0.15 animations:^{ stage.alpha = 0.0; } completion:^(BOOL finished) {
+        [stage removeFromSuperview];
+    }];
+}
+
+static BOOL C9KeypadIsReady(UIView *passcode) {
+    UIView *pad = C9FindSubview(passcode, @"SBUIPasscodeLockNumberPad");
+    if (!pad.window) return NO;
+    CGFloat alpha = 1.0;
+    for (UIView *view = pad; view; view = view.superview) {
+        if (view.hidden) return NO;
+        alpha *= view.alpha;
+    }
+    return alpha > 0.95;
+}
+
+static void C9WaitForRealKeypad(NSInteger tries) {
+    if (keypadStage.hidden || !keypadStage) return;
+    if (tries <= 0 || C9KeypadIsReady(realPasscode)) {
+        C9ShowRealPasscode();
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        C9WaitForRealKeypad(tries - 1);
+    });
+}
+
+static void C9SlidePasscode(UIView *passcode, CGFloat from, CGFloat to, NSTimeInterval duration) {
+    CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"sublayerTransform"];
+    animation.fromValue = [NSValue valueWithCATransform3D:CATransform3DMakeTranslation(from, 0.0, 0.0)];
+    animation.toValue = [NSValue valueWithCATransform3D:CATransform3DMakeTranslation(to, 0.0, 0.0)];
+    animation.duration = duration;
+    animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [passcode.layer addAnimation:animation forKey:@"c9Passcode"];
+}
+
+static void C9PasscodeWillAppear(UIView *passcode) {
+    passcodeShowing = YES;
+    if (!sliderEnabled || slideOffset <= 0.0 || !passcode) return; // not opened by a slide
+    realPasscode = passcode;
+    if (keypadStage && !keypadStage.hidden) {
+        passcode.layer.mask = [CALayer layer];
+        // In case the appearance never completes.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (passcodeShowing) C9ShowRealPasscode();
+        });
+    } else {
+        C9SlidePasscode(passcode, -mainPage.bounds.size.width, 0.0, 0.3);
+    }
+}
+
+static void C9PasscodeDidAppear(void) {
+    C9WaitForRealKeypad(24);
+}
+
+static void C9PasscodeWillDisappear(UIView *passcode) {
+    passcodeShowing = NO;
+    if (!sliderEnabled || slideOffset <= 0.0 || C9DeviceAuthenticated()) return;
+    // Cancelled: the keypad leaves to the left and the lock screen comes back.
+    if (keypadCopy && keypadStage && passcode) {
+        passcode.layer.mask = [CALayer layer];
+        keypadStage.hidden = NO;
+    }
+    C9SlideContentTo(0.0, 0.35);
+}
+
+static void C9PasscodeDidDisappear(UIView *passcode) {
+    passcode.layer.mask = nil;
+}
+
+// The rest of the way off the screen, at the speed of the finger, then unlock.
+static void C9SlideOutAndUnlock(CGFloat width, CGFloat velocity) {
+    unlockPending = YES;
+    if (C9DeviceAuthenticated()) C9DropKeypad(YES); // recognized during the swipe
+    NSTimeInterval duration = (width - slideOffset) / MAX(velocity, 1200.0);
+    C9SlideContentTo(width, MIN(MAX(duration, 0.1), 0.3));
+    C9RequestUnlock();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        unlockPending = NO;
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Neither unlocked nor asked for the passcode: come back.
+        if (onLockScreen && !passcodeShowing && slideOffset >= width) C9SlideContentTo(0.0, 0.3);
+    });
+}
+
 @interface C9SlideGesture : NSObject <UIGestureRecognizerDelegate>
 @end
 
 static C9SlideGesture *slideGesture;
 
-// Dragging the volume slider, or swiping a notification to open it, must not
-// unlock as well.
+// Dragging the volume slider must not unlock as well.
 static BOOL C9TouchBelongsToControl(UIView *view) {
     Class volumeView = NSClassFromString(@"MPVolumeView");
-    Class notificationCell = NSClassFromString(@"NCNotificationListCell");
     for (UIView *current = view; current && current != mainPage; current = current.superview) {
         if ([current isKindOfClass:[UISlider class]]) return YES;
         if (volumeView && [current isKindOfClass:volumeView]) return YES;
-        if (notificationCell && [current isKindOfClass:notificationCell]) return YES;
     }
     return NO;
 }
@@ -154,30 +422,28 @@ static BOOL C9SlideAllowed(void) {
 - (void)panned:(UIPanGestureRecognizer *)pan {
     CGFloat width = pan.view.bounds.size.width;
     CGFloat travel = MAX(0.0, [pan translationInView:pan.view].x);
+    CGFloat velocity = [pan velocityInView:pan.view].x;
     switch (pan.state) {
         case UIGestureRecognizerStateBegan:
+            C9FindSlidingViews();
+            C9PlaceKeypad();
+            C9SlideContentTo(travel, 0.0);
+            break;
         case UIGestureRecognizerStateChanged:
-            slideView.transform = CGAffineTransformMakeTranslation(travel, 0.0);
-            slideView.alpha = MAX(0.0, 1.0 - travel / (width * 0.5));
-            if (width > 0.0 && travel > width * kUnlockDistance && C9SlideAllowed()) {
-                unlockPending = YES;
-                pan.enabled = NO; // ends this swipe
-                pan.enabled = YES;
-                C9RequestUnlock();
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    unlockPending = NO;
-                    slideView.transform = CGAffineTransformIdentity;
-                    slideView.alpha = 1.0;
-                });
-            }
+            C9SlideContentTo(travel, 0.0);
+            break;
+        case UIGestureRecognizerStateEnded: {
+            BOOL far = width > 0.0 && travel > width * kUnlockDistance && velocity > -100.0; // not on the way back
+            BOOL flick = travel > kFlickDistance && velocity > kFlickVelocity;
+            if ((far || flick) && C9SlideAllowed()) C9SlideOutAndUnlock(width, velocity);
+            else C9SlideContentTo(0.0, 0.25);
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            C9SlideContentTo(0.0, 0.25);
             break;
         default:
-            if (!unlockPending) {
-                [UIView animateWithDuration:0.25 animations:^{
-                    slideView.transform = CGAffineTransformIdentity;
-                    slideView.alpha = 1.0;
-                }];
-            }
             break;
     }
 }
@@ -219,7 +485,11 @@ static void C9RestoreHiddenViews(void) {
 // Applies the on/off switch to everything that is already on screen.
 static void C9SliderSettingsChanged(void) {
     C9SliderReadSettings();
-    if (!sliderEnabled) C9RestoreHiddenViews();
+    if (!sliderEnabled) {
+        C9RestoreHiddenViews();
+        C9SlideContentTo(0.0, 0.0);
+        C9DropKeypad(NO);
+    }
     C9SliderRefresh();
     [mainPage.window setNeedsLayout];
     if (coverSheet.isViewLoaded) [coverSheet.view setNeedsLayout];
@@ -342,9 +612,43 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 }
 %end
 
-%hook SBPasscodeEntryTransientOverlayViewController
+// The passcode screen of the lock screen.
+%hook CSPasscodeViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    C9PasscodeWillAppear(C9ObjectIvar(self, "_passcodeLockView"));
+}
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    C9PasscodeDidAppear();
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    C9PasscodeWillDisappear(C9ObjectIvar(self, "_passcodeLockView"));
+}
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
+    C9PasscodeDidDisappear(C9ObjectIvar(self, "_passcodeLockView"));
+}
+%end
+
+// The passcode screen shown as an overlay.
+%hook SBPasscodeEntryTransientOverlayViewController
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    C9PasscodeWillAppear(C9ObjectIvar(self, "_passcodeView"));
+}
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    C9PasscodeDidAppear();
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    %orig;
+    C9PasscodeWillDisappear(C9ObjectIvar(self, "_passcodeView"));
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    %orig;
+    C9PasscodeDidDisappear(C9ObjectIvar(self, "_passcodeView"));
     if (!sliderEnabled) return;
     CSCoverSheetViewController *controller = coverSheet;
     BOOL authenticated = [controller respondsToSelector:@selector(isAuthenticated)] && controller.authenticated;
@@ -385,7 +689,14 @@ static void C9CheckSlide(CSScrollView *scrollView, BOOL requireDrag) {
 %end
 
 static void C9SliderDisplayChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{ C9SetOnLockScreen(YES); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        C9SetOnLockScreen(YES);
+        if (!unlockPending && !passcodeShowing) C9SlideContentTo(0.0, 0.0);
+        // Ready before the first swipe, so the swipe does not have to wait for it.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (onLockScreen && !C9DeviceAuthenticated()) C9MakeKeypad();
+        });
+    });
 }
 
 %ctor {
