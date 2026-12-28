@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 #import <substrate.h>
 #import <notify.h>
+#import <rootless.h>
 #import "C9ClassicIcons.h"
 
 static const NSInteger kSegments = 16;
@@ -52,9 +53,11 @@ static void C9VolumeReadSettings(void) {
 
 #pragma mark - Icons
 
-// The icons are drawn in code. Images of your own in
-// /var/mobile/Library/classic9/Volume/ (speaker.png, mute.png, ringer.png,
-// ringer-silence.png, black on transparent) replace them. Looked up again
+// Images are PNGs named speaker, mute, ringer and ringer-silence, black on
+// transparent. They are taken from
+//   /var/mobile/Library/classic9/Volume/                              (your own)
+//   /var/jb/Library/Application Support/classic9/iOS9/Volume/  (from the package)
+// in that order. Without an image the icon is drawn in code. Looked up again
 // after every settings change.
 static NSMutableDictionary<NSString *, UIImage *> *iconCache;
 
@@ -63,15 +66,20 @@ static UIImage *C9HUDIcon(NSString *name) {
     UIImage *icon = iconCache[name];
     if (icon) return icon;
     BOOL bell = [name hasPrefix:@"ringer"];
-    NSString *path = [NSString stringWithFormat:@"/var/mobile/Library/classic9/Volume/%@.png", name];
-    CGImageRef image = [UIImage imageWithContentsOfFile:path].CGImage;
-    // Whatever its resolution, the image is shown at the size of the original.
-    CGFloat scale = image ? CGImageGetWidth(image) / (bell ? 69.0 : 77.0) : 0.0;
-    if (scale > 0.0 && CGImageGetHeight(image) / scale <= 90.0) {
+    NSArray<NSString *> *folders = @[@"/var/mobile/Library/classic9/Volume",
+                                     ROOT_PATH_NS(@"/Library/Application Support/classic9/iOS9/Volume")];
+    for (NSString *folder in folders) {
+        NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/%@.png", folder, name]];
+        UIImage *file = data ? [UIImage imageWithData:data] : nil;
+        CGImageRef image = file.CGImage;
+        if (!image) continue;
+        // Whatever its resolution, the image is shown at the size of the original.
+        CGFloat scale = CGImageGetWidth(image) / (bell ? 69.0 : 77.0);
+        if (CGImageGetHeight(image) / scale > 90.0) continue;
         icon = [[UIImage imageWithCGImage:image scale:scale orientation:UIImageOrientationUp] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    } else {
-        icon = bell ? C9HUDBellIcon([name isEqualToString:@"ringer-silence"]) : C9HUDSpeakerIcon([name isEqualToString:@"mute"]);
+        break;
     }
+    if (!icon) icon = bell ? C9HUDBellIcon([name isEqualToString:@"ringer-silence"]) : C9HUDSpeakerIcon([name isEqualToString:@"mute"]);
     iconCache[name] = icon;
     return icon;
 }
@@ -97,12 +105,18 @@ static void C9StopAnimations(UIView *view) {
     for (UIView *subview in view.subviews) C9StopAnimations(subview);
 }
 
+// Without group opacity every layer fades on its own, so the blur keeps seeing
+// the screen behind it. As a group it would be cut off from it while fading.
+static void C9FadeLayersSeparately(UIView *view) {
+    view.layer.allowsGroupOpacity = NO;
+    for (UIView *subview in view.subviews) C9FadeLayersSeparately(subview);
+}
+
 // Sizes, positions and timing are those of the iOS 9.3.5 HUD: a 155 pt light
 // blur with 9 pt corners, a bold 16 pt title, the icon 3 pt below the middle, a
 // 129 x 7 pt track holding 16 white cells of 7 x 5 pt, and a 14 pt second line.
 @implementation C9VolumeHUDView {
     UIVisualEffectView *_background;
-    UIBlurEffect *_blur;
     UIView *_content;
     UILabel *_title;
     UILabel *_subtitle;
@@ -128,10 +142,8 @@ static void C9StopAnimations(UIView *view) {
         self.userInteractionEnabled = NO;
 
         // The plain light blur lets the colors behind it through, as iOS 9 did.
-        // The corners are cut on the effect view itself, and its alpha is never
-        // changed: a see-through parent stops the blur from working.
-        _blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleLight];
-        _background = [[UIVisualEffectView alloc] initWithEffect:_blur];
+        // The corners are cut on the effect view itself.
+        _background = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleLight]];
         _background.layer.cornerRadius = 9.0;
         _background.clipsToBounds = YES;
         [self addSubview:_background];
@@ -215,19 +227,20 @@ static void C9StopAnimations(UIView *view) {
 }
 
 - (void)appear {
-    if (_background.effect && _content.alpha == 1.0) return;
-    C9StopAnimations(_background);
+    if (self.alpha == 1.0 && _segmentHolder.alpha == 1.0) return;
+    C9StopAnimations(self);
     [UIView performWithoutAnimation:^{
-        self->_background.effect = self->_blur;
-        self->_content.alpha = 1.0;
+        self.alpha = 1.0;
         self->_segmentHolder.alpha = 1.0;
     }];
 }
 
+// The whole box turns transparent while its blur stays as strong as it was.
+// Weakening the blur instead leaves a slowly sharpening patch behind.
 - (void)fadeWithCompletion:(void (^)(void))completion {
+    C9FadeLayersSeparately(self);
     [UIView animateWithDuration:kFadeTime animations:^{
-        self->_background.effect = nil;
-        self->_content.alpha = 0.0;
+        self.alpha = 0.0;
     } completion:^(BOOL finished) {
         completion();
     }];
@@ -303,8 +316,9 @@ static void C9PlaceHUD(void) {
     hudView.transform = CGAffineTransformMakeRotation(placedAngle);
 }
 
-// Keeps the HUD in the middle (5 pt higher in portrait, as on iOS 9). UIKit lays this view out inside its rotation
-// animation, so the HUD turns on the spot instead of drifting to an edge.
+// Keeps the HUD in the middle (5 pt higher in portrait, as on iOS 9). UIKit lays
+// this view out inside its rotation animation, so the HUD turns on the spot
+// instead of drifting to an edge.
 @interface C9HUDContainerView : UIView
 @end
 
@@ -363,6 +377,15 @@ static BOOL C9PrepareHUD(void) {
     return YES;
 }
 
+// Takes the HUD off the screen at once.
+static void C9RemoveHUD(void) {
+    if (!hudWindow || hudWindow.hidden) return;
+    showToken++;
+    hudWindow.hidden = YES;
+    [angleTimer invalidate];
+    angleTimer = nil;
+}
+
 static void C9PresentHUD(void) {
     // The token changes first: stopping a fade runs its completion.
     NSUInteger token = ++showToken;
@@ -388,10 +411,7 @@ static void C9PresentHUD(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kVisibleTime * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token != showToken) return;
         [hudView fadeWithCompletion:^{
-            if (token != showToken) return;
-            hudWindow.hidden = YES;
-            [angleTimer invalidate];
-            angleTimer = nil;
+            if (token == showToken) C9RemoveHUD();
         }];
     });
 }
@@ -420,6 +440,30 @@ static float lastVolume = -1.0f;
 static NSString *lastCategory;
 static CFAbsoluteTime lastUserAction = 0;
 
+#pragma mark - Screenshots
+
+// Volume up + side button takes a screenshot; that press is not about volume.
+static CFAbsoluteTime quietUntil = 0;
+
+static BOOL C9SideButtonIsDown(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    SEL lockButton = NSSelectorFromString(@"lockHardwareButton"), isDown = NSSelectorFromString(@"isButtonDown");
+    id button = [app respondsToSelector:lockButton] ? ((id (*)(id, SEL))objc_msgSend)(app, lockButton) : nil;
+    return [button respondsToSelector:isDown] && ((BOOL (*)(id, SEL))objc_msgSend)(button, isDown);
+}
+
+// Removes the HUD and keeps it away for a moment. Flushed, so that it is gone
+// before the screen is captured.
+static void C9StayOutOfScreenshot(void) {
+    if (!hudOn) return;
+    quietUntil = CFAbsoluteTimeGetCurrent() + 1.0;
+    if (!hudWindow || hudWindow.hidden) return;
+    C9RemoveHUD();
+    [CATransaction flush];
+}
+
+#pragma mark - Volume changes
+
 // Reads the volume of whatever the buttons control right now and shows it:
 // always after a button press, otherwise only when the value really changed
 // within the same category.
@@ -436,6 +480,7 @@ static void C9ShowCurrentVolume(BOOL userAction) {
     lastCategory = category;
     BOOL recentPress = CFAbsoluteTimeGetCurrent() - lastUserAction < 0.6;
     if (!userAction && !recentPress && !changed) return;
+    if (CFAbsoluteTimeGetCurrent() < quietUntil || C9SideButtonIsDown()) return;
     BOOL ringer = [category isEqualToString:@"Ringtone"];
     C9ShowHUD(volume, ringer);
 }
@@ -544,6 +589,33 @@ static void C9HookRingerIndicator(void) {
 - (void)volumeDecreasePress:(id)event {
     %orig;
     C9VolumeDidChange(YES);
+}
+%end
+
+// The side button right after a volume button starts a screenshot.
+%hook SBLockHardwareButton
+- (void)buttonDown:(id)recognizer {
+    if (CFAbsoluteTimeGetCurrent() - lastUserAction < 0.4) C9StayOutOfScreenshot();
+    %orig;
+}
+%end
+
+// Every screenshot, also one taken with AssistiveTouch.
+%hook SBCombinationHardwareButtonActions
+- (void)performTakeScreenshotAction {
+    C9StayOutOfScreenshot();
+    %orig;
+}
+%end
+
+%hook SpringBoard
+- (void)_takeScreenshotWithOptionsCollection:(id)options presentationOptions:(id)presentation {
+    C9StayOutOfScreenshot();
+    %orig;
+}
+- (void)takeScreenshot {
+    C9StayOutOfScreenshot();
+    %orig;
 }
 %end
 
