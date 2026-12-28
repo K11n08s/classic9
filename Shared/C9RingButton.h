@@ -23,6 +23,9 @@ void C9BringRingToFront(UIControl *button);
 // Back below the button's own subviews.
 void C9SendRingToBack(UIControl *button);
 
+// Takes the ring off again. Fills hidden for it are not put back.
+void C9RemoveRing(UIControl *button);
+
 // Same, with the fill opacity of your choice.
 void C9SetRingFilledAlpha(UIControl *button, BOOL filled, CGFloat alpha, BOOL animated);
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated);

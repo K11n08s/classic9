@@ -38,6 +38,13 @@ for pkg in $PACKAGES; do
         cp Modules/LockSound/Resources/lock.caf "layout/Library/Application Support/classic9/lock.caf"
     fi
 
+    # Original iOS 9 images, one folder per module.
+    for name in $(value C9_MODULES "$pkg"); do
+        [ -d "Resources/iOS9/$name" ] || continue
+        mkdir -p "layout/Library/Application Support/classic9/iOS9/$name"
+        cp "Resources/iOS9/$name/"*.png "layout/Library/Application Support/classic9/iOS9/$name/"
+    done
+
     rm -rf build-debs
     make clean package FINALPACKAGE=1 C9_PACKAGE="$pkg"
     mv build-debs/*.deb dist/

@@ -22,86 +22,116 @@ static UIBezierPath *C9Line(CGFloat width) {
 
 #pragma mark - Call buttons
 
-// The outline of a speaker: a small box and a cone, in a box of w x h.
-static void C9AddSpeakerOutline(UIBezierPath *path, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
-    [path moveToPoint:CGPointMake(x, y + h * 0.33)];
-    [path addLineToPoint:CGPointMake(x + w * 0.36, y + h * 0.33)];
-    [path addLineToPoint:CGPointMake(x + w, y)];
-    [path addLineToPoint:CGPointMake(x + w, y + h)];
-    [path addLineToPoint:CGPointMake(x + w * 0.36, y + h * 0.67)];
-    [path addLineToPoint:CGPointMake(x, y + h * 0.67)];
-    [path closePath];
+// The icons are drawn on a canvas of 114 x 105 units, a third of a point each
+// on an iOS 9 button of 75 pt.
+static void C9Rect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
+    [[UIBezierPath bezierPathWithRect:CGRectMake(x, y, w, h)] fill];
 }
 
-UIImage *C9CallIcon(NSString *name, CGFloat size) {
-    CGFloat line = MAX(1.2, size / 24.0);
-    return C9Render(CGSizeMake(size, size), ^(CGFloat w, CGFloat h) {
+static void C9Polygon(const CGPoint *points, NSInteger count) {
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:points[0]];
+    for (NSInteger i = 1; i < count; i++) [path addLineToPoint:points[i]];
+    [path closePath];
+    [path fill];
+}
+
+UIImage *C9CallIcon(NSString *name, CGFloat diameter) {
+    CGFloat unit = diameter / 75.0 / 3.0;
+    return C9Render(CGSizeMake(114.0 * unit, 105.0 * unit), ^(CGFloat w, CGFloat h) {
+        CGContextScaleCTM(UIGraphicsGetCurrentContext(), unit, unit);
         if ([name isEqualToString:@"mute"]) {
-            // A microphone with its stand, crossed out.
-            UIBezierPath *mic = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(w * 0.38, h * 0.08, w * 0.24, h * 0.48) cornerRadius:w * 0.12];
-            mic.lineWidth = line;
-            [mic stroke];
-            UIBezierPath *stand = C9Line(line);
-            [stand addArcWithCenter:CGPointMake(w * 0.5, h * 0.42) radius:w * 0.22 startAngle:0 endAngle:M_PI clockwise:YES];
-            [stand moveToPoint:CGPointMake(w * 0.5, h * 0.64)];
-            [stand addLineToPoint:CGPointMake(w * 0.5, h * 0.84)];
-            [stand moveToPoint:CGPointMake(w * 0.36, h * 0.84)];
-            [stand addLineToPoint:CGPointMake(w * 0.64, h * 0.84)];
-            [stand stroke];
-            UIBezierPath *slash = C9Line(line);
-            [slash moveToPoint:CGPointMake(w * 0.2, h * 0.1)];
-            [slash addLineToPoint:CGPointMake(w * 0.8, h * 0.9)];
+            // A filled microphone in its holder, crossed out with a gap on both sides.
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(40.5, 3, 33, 69) cornerRadius:16.5] fill];
+            UIBezierPath *holder = C9Line(3.0);
+            holder.lineCapStyle = kCGLineCapButt;
+            [holder moveToPoint:CGPointMake(31.5, 37)];
+            [holder addLineToPoint:CGPointMake(31.5, 55)];
+            [holder addArcWithCenter:CGPointMake(57, 55) radius:25.5 startAngle:M_PI endAngle:0 clockwise:NO];
+            [holder addLineToPoint:CGPointMake(82.5, 37)];
+            [holder moveToPoint:CGPointMake(57, 80)];
+            [holder addLineToPoint:CGPointMake(57, 100)];
+            [holder stroke];
+            C9Rect(40.5, 99, 33, 3);
+            UIBezierPath *slash = C9Line(13.0);
+            slash.lineCapStyle = kCGLineCapButt;
+            [slash moveToPoint:CGPointMake(31.5, 2)];
+            [slash addLineToPoint:CGPointMake(89.5, 101)];
+            [slash strokeWithBlendMode:kCGBlendModeClear alpha:1.0];
+            slash.lineWidth = 3.2;
             [slash stroke];
         } else if ([name isEqualToString:@"keypad"]) {
-            // Twelve dots, three by four.
-            CGFloat r = w * 0.055, step = w * 0.22;
-            for (NSInteger row = 0; row < 4; row++) {
-                for (NSInteger col = 0; col < 3; col++) {
-                    CGPoint c = CGPointMake(w * 0.5 + (col - 1) * step, h * 0.5 + (row - 1.5) * step);
-                    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.x - r, c.y - r, r * 2, r * 2)] fill];
-                }
+            // Nine dots, three by three.
+            for (NSInteger i = 0; i < 9; i++) {
+                CGPoint c = CGPointMake(57.0 + (i % 3 - 1) * 31.5, 52.5 + (i / 3 - 1) * 31.5);
+                [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.x - 12.0, c.y - 12.0, 24.0, 24.0)] fill];
             }
         } else if ([name isEqualToString:@"speaker"]) {
-            UIBezierPath *body = C9Line(line);
-            C9AddSpeakerOutline(body, w * 0.1, h * 0.27, w * 0.36, h * 0.46);
-            [body stroke];
-            UIBezierPath *waves = C9Line(line);
-            CGPoint c = CGPointMake(w * 0.46, h * 0.5);
-            for (NSInteger i = 1; i <= 3; i++) {
-                CGFloat r = w * (0.1 + 0.12 * i);
-                CGFloat a = M_PI * (0.30 - 0.02 * i);
-                [waves moveToPoint:CGPointMake(c.x + r * cos(-a), c.y + r * sin(-a))];
-                [waves addArcWithCenter:c radius:r startAngle:-a endAngle:a clockwise:YES];
+            const CGPoint body[] = {{1, 37.5}, {25, 37.5}, {48, 20.5}, {48, 84}, {25, 67.5}, {1, 67.5}};
+            C9Polygon(body, 6);
+            // Three waves, each given by its ends and its widest point.
+            const CGFloat waves[3][3] = {{60, 68, 21}, {77, 89, 33}, {94, 110, 46}};
+            UIBezierPath *lines = C9Line(4.5);
+            for (NSInteger i = 0; i < 3; i++) {
+                CGFloat depth = waves[i][1] - waves[i][0], half = waves[i][2];
+                CGFloat r = (half * half + depth * depth) / (2.0 * depth);
+                CGFloat a = asin(half / r);
+                CGPoint c = CGPointMake(waves[i][1] - r, 52.5);
+                [lines moveToPoint:CGPointMake(c.x + r * cos(-a), c.y + r * sin(-a))];
+                [lines addArcWithCenter:c radius:r startAngle:-a endAngle:a clockwise:YES];
             }
-            [waves stroke];
+            [lines stroke];
         } else if ([name isEqualToString:@"add"]) {
-            UIBezierPath *plus = C9Line(line);
-            [plus moveToPoint:CGPointMake(w * 0.5, h * 0.16)];
-            [plus addLineToPoint:CGPointMake(w * 0.5, h * 0.84)];
-            [plus moveToPoint:CGPointMake(w * 0.16, h * 0.5)];
-            [plus addLineToPoint:CGPointMake(w * 0.84, h * 0.5)];
-            [plus stroke];
+            C9Rect(18, 48, 78, 9);
+            C9Rect(52.5, 13.5, 9, 78);
         } else if ([name isEqualToString:@"facetime"]) {
-            // A video camera: a rounded body and a lens on the right.
-            UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(w * 0.08, h * 0.3, w * 0.56, h * 0.4) cornerRadius:w * 0.06];
-            body.lineWidth = line;
-            [body stroke];
-            UIBezierPath *lens = C9Line(line);
-            [lens moveToPoint:CGPointMake(w * 0.64, h * 0.44)];
-            [lens addLineToPoint:CGPointMake(w * 0.92, h * 0.3)];
-            [lens addLineToPoint:CGPointMake(w * 0.92, h * 0.7)];
-            [lens addLineToPoint:CGPointMake(w * 0.64, h * 0.56)];
-            [lens stroke];
+            // A video camera: a filled body, the lens and its front edge.
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(12, 27, 59, 51) cornerRadius:7] fill];
+            const CGPoint lens[] = {{75, 45.5}, {94.5, 33}, {94.5, 72}, {75, 59.5}};
+            C9Polygon(lens, 4);
+            C9Rect(97.5, 33, 4.5, 39);
         } else if ([name isEqualToString:@"contacts"]) {
-            // A head and shoulders.
-            UIBezierPath *head = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(w * 0.34, h * 0.1, w * 0.32, h * 0.32)];
-            head.lineWidth = line;
-            [head stroke];
-            UIBezierPath *body = C9Line(line);
-            [body moveToPoint:CGPointMake(w * 0.14, h * 0.9)];
-            [body addCurveToPoint:CGPointMake(w * 0.86, h * 0.9) controlPoint1:CGPointMake(w * 0.14, h * 0.46) controlPoint2:CGPointMake(w * 0.86, h * 0.46)];
+            // A filled head, neck and shoulders.
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(37.5, 12, 39, 51)] fill];
+            UIBezierPath *body = [UIBezierPath bezierPath];
+            [body moveToPoint:CGPointMake(46.5, 54)];
+            [body addLineToPoint:CGPointMake(67.5, 54)];
+            [body addLineToPoint:CGPointMake(67.5, 73)];
+            [body addCurveToPoint:CGPointMake(97, 93) controlPoint1:CGPointMake(68.5, 80) controlPoint2:CGPointMake(91, 78)];
+            [body addLineToPoint:CGPointMake(17, 93)];
+            [body addCurveToPoint:CGPointMake(46.5, 73) controlPoint1:CGPointMake(23, 78) controlPoint2:CGPointMake(45.5, 80)];
             [body closePath];
-            [body stroke];
+            [body fill];
+        } else if ([name isEqualToString:@"merge"]) {
+            // Two lines that join in an arrow.
+            const CGPoint head[] = {{58.5, 12}, {76, 42}, {41, 42}};
+            C9Polygon(head, 3);
+            UIBezierPath *lines = C9Line(9.0);
+            lines.lineCapStyle = kCGLineCapButt;
+            [lines moveToPoint:CGPointMake(58.5, 41)];
+            [lines addLineToPoint:CGPointMake(58.5, 50)];
+            [lines addCurveToPoint:CGPointMake(28, 88) controlPoint1:CGPointMake(58.5, 66) controlPoint2:CGPointMake(46, 83)];
+            [lines moveToPoint:CGPointMake(58.5, 50)];
+            [lines addCurveToPoint:CGPointMake(89, 88) controlPoint1:CGPointMake(58.5, 66) controlPoint2:CGPointMake(71, 83)];
+            [lines stroke];
+        } else if ([name isEqualToString:@"swap"]) {
+            // One line with two bends and an arrow at both ends.
+            const CGPoint up[] = {{27, 10}, {41.5, 36}, {12.5, 36}};
+            const CGPoint down[] = {{87, 92}, {101.5, 66}, {72.5, 66}};
+            C9Polygon(up, 3);
+            C9Polygon(down, 3);
+            UIBezierPath *line = C9Line(9.0);
+            line.lineCapStyle = kCGLineCapButt;
+            [line moveToPoint:CGPointMake(27, 35)];
+            [line addLineToPoint:CGPointMake(27, 66)];
+            [line addArcWithCenter:CGPointMake(42, 66) radius:15 startAngle:M_PI endAngle:0 clockwise:NO];
+            [line addLineToPoint:CGPointMake(57, 36)];
+            [line addArcWithCenter:CGPointMake(72, 36) radius:15 startAngle:M_PI endAngle:0 clockwise:YES];
+            [line addLineToPoint:CGPointMake(87, 67)];
+            [line stroke];
+        } else if ([name isEqualToString:@"hold"]) {
+            C9Rect(30, 18, 18, 69);
+            C9Rect(66, 18, 18, 69);
         }
     });
 }

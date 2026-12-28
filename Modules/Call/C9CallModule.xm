@@ -3,18 +3,21 @@
 // The call screen runs in InCallService. On iOS 17 the status line sits above
 // the name and the six round buttons (End included) fill the bottom of the
 // screen. iOS 9 shows:
-//   - the name first, in a thin font, with the status line underneath
+//   - the name first, centered in a light font, with the status line underneath
 //   - thin white ring buttons in the middle of the screen:
 //       Mute     Keypad    Speaker
 //       Add      FaceTime  Contacts
 //   - the red End button on its own at the bottom
 // Buttons are recognized by their SF Symbol, so any language works.
 // Everything is moved with transforms; the system layout is left alone.
+// Sizes come from the iOS 9.3.5 call screen (PHAudioCallControlsView,
+// PHAudioControlsButton, PHRingView and PHSingleCallParticipantLabelView).
 
 #import "C9Core.h"
 #import "C9RingButton.h"
 #import "C9ClassicIcons.h"
 #import <objc/runtime.h>
+#import <rootless.h>
 #import <objc/message.h>
 
 typedef NS_ENUM(NSInteger, C9CallRole) {
@@ -29,12 +32,16 @@ typedef NS_ENUM(NSInteger, C9CallRole) {
     // A button of the app that placed the call (WhatsApp and the like). On
     // iOS 16 it took the place of Contacts.
     C9CallRoleApp,
+    // Only shown with two calls, or a call on hold.
+    C9CallRoleMerge,
+    C9CallRoleSwap,
+    C9CallRoleHold,
 };
 
 static BOOL classicButtons;
 static BOOL classicLayout;
 static BOOL nameFirst;
-static const CGFloat kCallRingLine = 1.2;
+static const CGFloat kCallRingLine = 1.5;
 
 // 0 = keep the system background, 1 = iOS 9 blur, 2 = black.
 static NSInteger backgroundMode;
@@ -90,6 +97,16 @@ static void C9CallReadSettings(void) {
     moduleOn = C9TweakEnabled() && C9SettingBool(@"callEnabled", YES);
 }
 
+// Icon images found on the device, stored in the settings by SpringBoard.
+static NSString *const kIconImagesKey = @"callIconImages";
+
+// The settings that change how the screen looks. The wallpaper is not one of
+// them: a new one only replaces the backdrop.
+static NSString *C9CallSettingsSignature(void) {
+    return [NSString stringWithFormat:@"%d%d%d%d%d%d%ld/%lu", moduleOn, classicButtons, classicLayout, nameFirst,
+            contactsButtonEnabled, classicIcons, (long)backgroundMode, (unsigned long)(C9SettingData(kIconImagesKey).hash + C9SettingData(kIconImagesKey).length)];
+}
+
 #pragma mark - Finding things
 
 static NSString *C9FirstSymbol(UIView *view, NSInteger depth) {
@@ -120,6 +137,10 @@ static BOOL C9LooksRed(UIView *view, NSInteger depth) {
 static C9CallRole C9RoleForButton(UIControl *button) {
     NSString *symbol = C9FirstSymbol(button, 0).lowercaseString ?: @"";
     if ([symbol containsString:@"phone.down"] || C9LooksRed(button, 0)) return C9CallRoleEnd;
+    if ([symbol containsString:@"merge"]) return C9CallRoleMerge;
+    if (![symbol containsString:@"camera"] && ([symbol containsString:@"swap"] || [symbol containsString:@"arrow.up.arrow.down"] ||
+        [symbol containsString:@"arrow.left.arrow.right"] || [symbol containsString:@"arrow.triangle.2.circlepath"])) return C9CallRoleSwap;
+    if ([symbol containsString:@"pause"]) return C9CallRoleHold;
     if ([symbol containsString:@"mic"]) return C9CallRoleMute;
     if ([symbol containsString:@"circle.grid"] || [symbol containsString:@"keypad"] || [symbol containsString:@"number"]) return C9CallRoleKeypad;
     if ([symbol containsString:@"speaker"] || [symbol containsString:@"airplayaudio"] || [symbol containsString:@"airpods"] ||
@@ -182,6 +203,74 @@ static void C9CollectLabels(UIView *view, NSInteger depth, CGFloat maxY, UIView 
     for (UIView *subview in view.subviews) C9CollectLabels(subview, depth + 1, maxY, root, labels);
 }
 
+#pragma mark - Saved state
+
+// What the system had before classic9 changed it, so that turning the module
+// off in the middle of a call puts everything back.
+static NSMapTable<UIView *, NSDictionary *> *savedViews;
+static NSMapTable<CALayer *, NSDictionary *> *savedLayers;
+static NSMapTable<UILabel *, UIFont *> *savedFonts;
+static NSHashTable<UIView *> *movedLabels;
+
+static id C9OrNull(id value) { return value ?: (id)[NSNull null]; }
+static id C9NullToNil(id value) { return value == [NSNull null] ? nil : value; }
+
+// Remembers a button and everything in it. Runs before every styling pass and
+// only saves what it has not seen yet.
+static void C9SaveButton(UIView *view, NSInteger depth) {
+    if (!view || depth > 8 || (depth > 0 && objc_getAssociatedObject(view, &kOwnButtonKey))) return;
+    if (!savedViews) {
+        savedViews = [NSMapTable weakToStrongObjectsMapTable];
+        savedLayers = [NSMapTable weakToStrongObjectsMapTable];
+    }
+    if (![savedViews objectForKey:view]) {
+        UIVisualEffect *effect = [view isKindOfClass:[UIVisualEffectView class]] ? ((UIVisualEffectView *)view).effect : nil;
+        // The button's own alpha is the system's business: classic9 never sets it.
+        [savedViews setObject:@{@"alpha": depth > 0 ? @(view.alpha) : [NSNull null], @"color": C9OrNull(view.backgroundColor), @"tint": C9OrNull(view.tintColor),
+                                @"shadow": @(view.layer.shadowOpacity), @"effect": C9OrNull(effect)} forKey:view];
+        for (CALayer *layer in view.layer.sublayers) {
+            if ([layer.delegate isKindOfClass:[UIView class]] || [savedLayers objectForKey:layer]) continue;
+            id fill = [layer isKindOfClass:[CAShapeLayer class]] ? (__bridge id)((CAShapeLayer *)layer).fillColor : nil;
+            [savedLayers setObject:@{@"hidden": @(layer.hidden), @"color": C9OrNull((__bridge id)layer.backgroundColor), @"fill": C9OrNull(fill)} forKey:layer];
+        }
+    }
+    for (UIView *subview in view.subviews) C9SaveButton(subview, depth + 1);
+}
+
+static void C9RestoreSavedState(void) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (UIView *view in savedViews) {
+        NSDictionary *saved = [savedViews objectForKey:view];
+        if (saved[@"alpha"] != [NSNull null]) view.alpha = [saved[@"alpha"] doubleValue];
+        view.backgroundColor = C9NullToNil(saved[@"color"]);
+        view.tintColor = C9NullToNil(saved[@"tint"]);
+        view.layer.shadowOpacity = [saved[@"shadow"] floatValue];
+        UIVisualEffect *effect = C9NullToNil(saved[@"effect"]);
+        if (effect && [view isKindOfClass:[UIVisualEffectView class]]) ((UIVisualEffectView *)view).effect = effect;
+    }
+    for (CALayer *layer in savedLayers) {
+        NSDictionary *saved = [savedLayers objectForKey:layer];
+        layer.hidden = [saved[@"hidden"] boolValue];
+        layer.backgroundColor = (__bridge CGColorRef)C9NullToNil(saved[@"color"]);
+        if ([layer isKindOfClass:[CAShapeLayer class]]) ((CAShapeLayer *)layer).fillColor = (__bridge CGColorRef)C9NullToNil(saved[@"fill"]);
+    }
+    for (UILabel *label in savedFonts) label.font = [savedFonts objectForKey:label];
+    for (UIView *label in movedLabels) label.transform = CGAffineTransformIdentity;
+    [savedViews removeAllObjects];
+    [savedLayers removeAllObjects];
+    [savedFonts removeAllObjects];
+    [movedLabels removeAllObjects];
+    [CATransaction commit];
+}
+
+static void C9SetLabelTransform(UIView *label, CGAffineTransform transform) {
+    if (!label) return;
+    if (!movedLabels) movedLabels = [NSHashTable weakObjectsHashTable];
+    [movedLabels addObject:label];
+    label.transform = transform;
+}
+
 // Center of a view without its transform, in root coordinates.
 static CGPoint C9RestingCenter(UIView *view, UIView *root) {
     return [view.superview convertPoint:view.center toView:root];
@@ -203,12 +292,20 @@ static NSHashTable<UIView *> *C9MovedViews(UIView *root) {
 static void C9MoveCenter(UIView *view, CGPoint target, UIView *root, UILabel *caption) {
     [C9MovedViews(root) addObject:view];
     view.transform = CGAffineTransformIdentity;
-    caption.transform = CGAffineTransformIdentity;
+    C9SetLabelTransform(caption, CGAffineTransformIdentity);
     CGPoint resting = C9RestingCenter(view, root);
     // Translate in the superview's space; scale between spaces is 1 here.
     CGAffineTransform move = CGAffineTransformMakeTranslation(target.x - resting.x, target.y - resting.y);
     view.transform = move;
-    caption.transform = move;
+    C9SetLabelTransform(caption, move);
+}
+
+// Back to where the system has it.
+static void C9UnmoveView(UIView *view, UIView *root, UILabel *caption) {
+    if (![C9MovedViews(root) containsObject:view]) return;
+    [C9MovedViews(root) removeObject:view];
+    view.transform = CGAffineTransformIdentity;
+    C9SetLabelTransform(caption, CGAffineTransformIdentity);
 }
 
 #pragma mark - Background
@@ -282,6 +379,7 @@ static void C9UncoverBackdrop(UIView *view, CGSize full, NSInteger depth, UIView
         BOOL big = layer.bounds.size.width >= full.width * 0.95 && layer.bounds.size.height >= full.height * 0.95;
         if (big && ([layer isKindOfClass:[CAGradientLayer class]] || layer.backgroundColor || layer.contents)) {
             layer.hidden = YES;
+            if (![hiddenLayers containsObject:layer]) C9CallLog(@"background: hid layer %@ in %@", NSStringFromClass([layer class]), NSStringFromClass([view class]));
             [hiddenLayers addObject:layer];
         }
     }
@@ -292,9 +390,13 @@ static void C9UncoverBackdrop(UIView *view, CGSize full, NSInteger depth, UIView
             continue;
         }
         if (C9HoldsCallContent(subview, 0)) continue;
+        NSString *name = NSStringFromClass([subview class]);
+        // The picture of a FaceTime call can fill the screen too.
+        if ([name containsString:@"Video"] || [name containsString:@"Preview"]) continue;
         BOOL plain = C9IsPlainBackground(subview) || [subview.layer isKindOfClass:[CAGradientLayer class]] || subview.subviews.count == 0;
         if (plain) {
             subview.hidden = YES;
+            if (![hiddenBackgrounds containsObject:subview]) C9CallLog(@"background: hid view %@", name);
             [hiddenBackgrounds addObject:subview];
         }
     }
@@ -355,6 +457,49 @@ static void C9ApplyCallBackground(UIView *root, UIView *endButton) {
     C9UncoverBackdrop(root, root.bounds.size, 0, backdrop);
 }
 
+#pragma mark - iOS 9 icons
+
+// Icon images are PNGs named mute, keypad, speaker, add, facetime, contacts,
+// merge, swap and hold; only their transparency counts. They are taken from
+//   /var/mobile/Library/classic9/Call/                              (your own)
+//   /var/jb/Library/Application Support/classic9/iOS9/Call/  (the iOS 9 originals)
+// in that order, and an icon without an image is drawn in code. The call screen
+// may not be allowed to read these folders, so SpringBoard puts the images in
+// the settings, which the call screen can always read.
+static void C9StoreIconImages(void) {
+    NSMutableDictionary<NSString *, NSData *> *images = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *folders = @[[kCustomBackgroundFolder stringByAppendingPathComponent:@"Call"],
+                                     ROOT_PATH_NS(@"/Library/Application Support/classic9/iOS9/Call")];
+    for (NSString *name in @[@"mute", @"keypad", @"speaker", @"add", @"facetime", @"contacts", @"merge", @"swap", @"hold"]) {
+        for (NSString *folder in folders) {
+            NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/%@.png", folder, name]];
+            if (!data.length || data.length > 256 * 1024 || ![UIImage imageWithData:data]) continue;
+            images[name] = data;
+            break;
+        }
+    }
+    NSData *stored = C9SettingData(kIconImagesKey);
+    NSDictionary *before = stored ? [NSPropertyListSerialization propertyListWithData:stored options:0 format:NULL error:nil] : nil;
+    if (images.count ? [images isEqual:before] : !stored) return;
+    NSData *packed = images.count ? [NSPropertyListSerialization dataWithPropertyList:images format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil] : nil;
+    CFStringRef domain = (__bridge CFStringRef)C9PrefsDomain;
+    CFPreferencesSetAppValue((__bridge CFStringRef)kIconImagesKey, (__bridge CFDataRef)packed, domain);
+    CFPreferencesAppSynchronize(domain);
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, NULL, YES);
+}
+
+static UIImage *C9IconImage(NSString *name, CGFloat diameter) {
+    NSData *stored = C9SettingData(kIconImagesKey);
+    NSDictionary *images = stored ? [NSPropertyListSerialization propertyListWithData:stored options:0 format:NULL error:nil] : nil;
+    NSData *data = [images isKindOfClass:[NSDictionary class]] ? images[name] : nil;
+    UIImage *source = [data isKindOfClass:[NSData class]] ? [UIImage imageWithData:data] : nil;
+    CGImageRef image = source.CGImage;
+    if (!image) return C9CallIcon(name, diameter);
+    // Whatever its resolution, it is shown as wide as on iOS 9.
+    CGFloat scale = CGImageGetWidth(image) / (diameter * 38.0 / 75.0);
+    return [[UIImage imageWithCGImage:image scale:scale orientation:UIImageOrientationUp] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
 #pragma mark - Contacts button
 
 static const void *kContactsButtonKey = &kContactsButtonKey;
@@ -403,7 +548,7 @@ static UIButton *C9ContactsButton(UIView *root, UIControl *sample) {
     button = [UIButton buttonWithType:UIButtonTypeCustom];
     objc_setAssociatedObject(button, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     button.frame = CGRectMake(0, 0, diameter, diameter + 30.0);
-    UIImageView *icon = [[UIImageView alloc] initWithImage:C9CallIcon(@"contacts", round(diameter * 0.42))];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:C9IconImage(@"contacts", diameter)];
     icon.tintColor = [UIColor whiteColor];
     icon.center = CGPointMake(diameter / 2.0, diameter / 2.0);
     icon.userInteractionEnabled = NO;
@@ -437,11 +582,24 @@ static BOOL C9EffectivelyVisible(UIView *view, UIView *root) {
     return YES;
 }
 
+// The same for touches: a moved button only takes a touch while the user can
+// see it. Behind the keypad it would swallow the digits.
+static BOOL C9AcceptsTouches(UIView *view, UIView *root) {
+    if (!C9EffectivelyVisible(view, root)) return NO;
+    for (UIView *v = view; v && v != root; v = v.superview) if (!v.userInteractionEnabled) return NO;
+    return [view isDescendantOfView:root];
+}
+
 #pragma mark - Name and status
 
-// Moves a label so its text starts at `left` and its top sits at `top`
-// (root coordinates), whatever alignment the label itself uses.
-static CGAffineTransform C9LeftAlignedTransform(UILabel *label, UIView *root, CGFloat left, CGFloat top) {
+// Where the text of a one-line label has its baseline, from the label's top.
+static CGFloat C9BaselineInLabel(UILabel *label) {
+    return (label.bounds.size.height - label.font.lineHeight) / 2.0 + label.font.ascender;
+}
+
+// Moves a label so its text is centered on the screen and its top sits at
+// `top` (root coordinates), whatever alignment the label itself uses.
+static CGAffineTransform C9CenteredTransform(UILabel *label, UIView *root, CGFloat top) {
     CGRect frame = [label.superview convertRect:label.frame toView:root];
     CGFloat textWidth = MIN([label sizeThatFits:CGSizeMake(CGFLOAT_MAX, frame.size.height)].width, frame.size.width);
     CGFloat textLeft = frame.origin.x;
@@ -451,11 +609,10 @@ static CGAffineTransform C9LeftAlignedTransform(UILabel *label, UIView *root, CG
     }
     if (alignment == NSTextAlignmentCenter) textLeft += (frame.size.width - textWidth) / 2.0;
     else if (alignment == NSTextAlignmentRight) textLeft += frame.size.width - textWidth;
-    return CGAffineTransformMakeTranslation(left - textLeft, top - frame.origin.y);
+    return CGAffineTransformMakeTranslation(root.bounds.size.width / 2.0 - textWidth / 2.0 - textLeft, top - frame.origin.y);
 }
 
-#pragma mark - iOS 9 icons
-
+#pragma mark - Icon overlay
 
 static UIImageView *C9SymbolImageView(UIView *view, NSInteger depth) {
     if (!view || depth > 6) return nil;
@@ -480,6 +637,9 @@ static NSString *C9IconNameForRole(C9CallRole role) {
         case C9CallRoleAdd: return @"add";
         case C9CallRoleFaceTime: return @"facetime";
         case C9CallRoleContacts: return @"contacts";
+        case C9CallRoleMerge: return @"merge";
+        case C9CallRoleSwap: return @"swap";
+        case C9CallRoleHold: return @"hold";
         default: return nil;
     }
 }
@@ -489,14 +649,16 @@ static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     NSString *name = C9IconNameForRole(role);
     UIImageView *overlay = objc_getAssociatedObject(button, kIconOverlayKey);
     if (!glyph || !name || !classicIcons) {
-        [overlay removeFromSuperview];
-        glyph.alpha = 1.0;
+        if (overlay.superview) {
+            [overlay removeFromSuperview];
+            glyph.alpha = 1.0;
+        }
         return;
     }
-    CGFloat size = round(button.bounds.size.width * 0.42);
+    CGFloat size = round(button.bounds.size.width);
     if (!overlay || overlay.tag != (NSInteger)size * 100 + role) {
         [overlay removeFromSuperview];
-        overlay = [[UIImageView alloc] initWithImage:C9CallIcon(name, size)];
+        overlay = [[UIImageView alloc] initWithImage:C9IconImage(name, size)];
         overlay.tag = (NSInteger)size * 100 + role;
         overlay.userInteractionEnabled = NO;
         objc_setAssociatedObject(overlay, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -504,7 +666,6 @@ static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     }
     if (overlay.superview != button) [button addSubview:overlay];
     else if (button.subviews.lastObject != overlay) [button bringSubviewToFront:overlay];
-    overlay.bounds = CGRectMake(0, 0, size, size);
     // Centered on the circle, which is the top part of a button with a caption.
     overlay.center = CGPointMake(button.bounds.size.width / 2.0, button.bounds.size.width / 2.0);
     overlay.tintColor = button.isSelected ? [UIColor blackColor] : [UIColor whiteColor];
@@ -573,13 +734,35 @@ static void C9StyleCallScreen(UIView *root) {
     C9CollectCallButtons(root, 0, buttons);
     UIControl *end = buttons[@(C9CallRoleEnd)];
     if (buttons.count < 3 || !end) return; // not the in-call screen
+    // The first passes of every call are logged.
+    static __weak UIView *loggedEnd;
     static NSUInteger styled = 0;
+    static CFAbsoluteTime lastPass = 0;
+    if (loggedEnd != end || CFAbsoluteTimeGetCurrent() - lastPass > 60.0) styled = 0;
+    loggedEnd = end;
+    lastPass = CFAbsoluteTimeGetCurrent();
     if (styled++ < 5) {
-        NSMutableArray *roles = [NSMutableArray array];
-        for (NSNumber *role in buttons) [roles addObject:role];
-        C9CallLog(@"styling %@ (%.0fx%.0f), buttons %@", NSStringFromClass([root class]), width, height, [roles componentsJoinedByString:@","]);
-        if (styled == 1) C9CallLog(@"top of the call screen:\n%@", C9OutlineTree(root, 0));
+        NSMutableArray *found = [NSMutableArray array];
+        for (NSNumber *role in buttons) {
+            CGRect f = buttons[role].bounds;
+            [found addObject:[NSString stringWithFormat:@"%@=%@ %.0fx%.0f", role, C9FirstSymbol(buttons[role], 0) ?: @"-", f.size.width, f.size.height]];
+        }
+        C9CallLog(@"styling %@ (%.0fx%.0f), buttons %@", NSStringFromClass([root class]), width, height, [found componentsJoinedByString:@", "]);
+        if (styled == 1) {
+            C9CallLog(@"top of the call screen:\n%@", C9OutlineTree(root, 0));
+            __weak UIView *weakRoot = root;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                UIView *view = weakRoot;
+                if (view.window) C9CallLog(@"three seconds later:\n%@", C9OutlineTree(view, 0));
+            });
+        }
     }
+    // With the keypad open the system hides the six buttons through a container.
+    UIControl *sample = buttons[@(C9CallRoleMute)] ?: buttons[@(C9CallRoleKeypad)] ?: buttons[@(C9CallRoleSpeaker)];
+    BOOL gridVisible = sample && C9EffectivelyVisible(sample, root);
+    static BOOL gridWasVisible = YES;
+    if (gridVisible != gridWasVisible) C9CallLog(gridVisible ? @"buttons back on screen" : @"buttons hidden (keypad)");
+    gridWasVisible = gridVisible;
     C9ApplyCallBackground(root, end);
 
     [UIView performWithoutAnimation:^{
@@ -587,6 +770,7 @@ static void C9StyleCallScreen(UIView *root) {
             for (NSNumber *role in buttons) {
                 if (role.integerValue == C9CallRoleEnd) continue;
                 UIControl *button = buttons[role];
+                C9SaveButton(button, 0);
                 C9ApplyClassicIcon(button, (C9CallRole)role.integerValue);
                 // A thin, translucent ring picks up the color of the background like iOS 9.
                 C9ApplyRingStyleWithLine(button, button.bounds.size.width, kCallRingLine, [UIColor colorWithWhite:1.0 alpha:0.55]);
@@ -603,39 +787,66 @@ static void C9StyleCallScreen(UIView *root) {
         }
 
         if (classicLayout) {
-            // Positions measured from the iOS 16 call screen, which kept the
-            // iOS 9 grid in the middle with End alone below it.
-            CGFloat column = width * 0.272;
-            CGFloat rowOne = height * 0.376;
-            CGFloat rowTwo = height * 0.529;
-            // An app's own button (WhatsApp...) takes the place of Contacts.
-            C9CallRole sixth = buttons[@(C9CallRoleContacts)] ? C9CallRoleContacts : C9CallRoleApp;
-            NSArray<NSNumber *> *grid = @[@(C9CallRoleMute), @(C9CallRoleKeypad), @(C9CallRoleSpeaker),
-                                          @(C9CallRoleAdd), @(C9CallRoleFaceTime), @(sixth)];
-            UIControl *sample = buttons[@(C9CallRoleMute)] ?: buttons[@(C9CallRoleKeypad)] ?: buttons[@(C9CallRoleSpeaker)];
+            // iOS 9: 28 pt between the columns and 45 pt between the rows of
+            // round buttons, with End alone below them.
+            CGFloat diameter = sample ? sample.bounds.size.width : end.bounds.size.width;
+            CGFloat column = MIN(diameter + 28.0, (width - diameter) / 2.0 - 8.0);
+            CGFloat rowPitch = diameter + 45.0;
+            CGFloat middle = height * 0.4525;
+
+            // The six places. With two calls Merge and Swap take the places of
+            // Add and FaceTime; an app's own button (WhatsApp...) that of Contacts.
+            NSArray<NSArray<NSNumber *> *> *wanted = @[@[@(C9CallRoleMute)], @[@(C9CallRoleKeypad)], @[@(C9CallRoleSpeaker)],
+                                                       @[@(C9CallRoleMerge), @(C9CallRoleAdd)], @[@(C9CallRoleSwap), @(C9CallRoleFaceTime)],
+                                                       @[@(C9CallRoleContacts), @(C9CallRoleApp)]];
+            NSMutableDictionary<NSNumber *, UIControl *> *left = [buttons mutableCopy];
+            [left removeObjectForKey:@(C9CallRoleEnd)];
+            UIControl *places[6] = {nil};
+            for (NSUInteger i = 0; i < 6; i++) {
+                for (NSNumber *role in wanted[i]) {
+                    if (places[i] || !left[role]) continue;
+                    places[i] = left[role];
+                    [left removeObjectForKey:role];
+                }
+            }
+            // Anything else goes to a place that is still free.
+            for (NSNumber *role in [left.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                for (NSUInteger i = 0; i < 6; i++) {
+                    if (places[i]) continue;
+                    places[i] = left[role];
+                    [left removeObjectForKey:role];
+                    break;
+                }
+            }
+            // No room: it stays where the system has it.
+            for (NSNumber *role in left) C9UnmoveView(left[role], root, C9CaptionForButton(left[role]));
+
             UIButton *contacts = objc_getAssociatedObject(root, kContactsButtonKey);
-            if (contactsButtonEnabled && !buttons[@(C9CallRoleContacts)] && !buttons[@(C9CallRoleApp)] && sample) {
+            if (contactsButtonEnabled && !places[5] && sample) {
                 contacts = C9ContactsButton(root, sample);
                 if (contacts.superview != root) [root addSubview:contacts];
-                CGFloat x = width / 2.0 + column;
-                CGFloat y = rowTwo + (contacts.bounds.size.height - contacts.bounds.size.width) / 2.0;
-                contacts.center = CGPointMake(x, y);
-                contacts.hidden = !C9EffectivelyVisible(sample, root);
+                contacts.center = CGPointMake(width / 2.0 + column, middle + rowPitch / 2.0 + (contacts.bounds.size.height - contacts.bounds.size.width) / 2.0);
+                contacts.hidden = !gridVisible;
             } else {
                 [contacts removeFromSuperview];
             }
-            for (NSUInteger i = 0; i < grid.count; i++) {
-                UIControl *button = buttons[grid[i]];
+            for (NSUInteger i = 0; i < 6; i++) {
+                UIControl *button = places[i];
                 if (!button) continue;
                 CGFloat x = width / 2.0 + column * ((CGFloat)(i % 3) - 1.0);
-                CGFloat y = i < 3 ? rowOne : rowTwo;
+                CGFloat y = middle + (i < 3 ? -0.5 : 0.5) * rowPitch;
                 // Controls that include their caption are taller than the circle.
                 y += (button.bounds.size.height - button.bounds.size.width) / 2.0;
                 C9MoveCenter(button, CGPointMake(x, y), root, C9CaptionForButton(button));
             }
-            CGFloat endY = height * 0.78;
-            endY += (end.bounds.size.height - end.bounds.size.width) / 2.0;
-            C9MoveCenter(end, CGPointMake(width / 2.0, endY), root, C9CaptionForButton(end));
+            if (gridVisible) {
+                CGFloat endY = height * 0.78;
+                endY += (end.bounds.size.height - end.bounds.size.width) / 2.0;
+                C9MoveCenter(end, CGPointMake(width / 2.0, endY), root, C9CaptionForButton(end));
+            } else {
+                // The system has already made room for End under its keypad.
+                C9UnmoveView(end, root, C9CaptionForButton(end));
+            }
         }
 
         if (nameFirst) {
@@ -645,26 +856,27 @@ static void C9StyleCallScreen(UIView *root) {
             for (UILabel *label in labels) if (!name || label.font.pointSize > name.font.pointSize) name = label;
             if (!name) return;
             UILabel *status = nil;
-            name.transform = CGAffineTransformIdentity;
+            C9SetLabelTransform(name, CGAffineTransformIdentity);
             CGRect nameFrame = [name.superview convertRect:name.frame toView:root];
             for (UILabel *label in labels) {
                 if (label == name) continue;
-                label.transform = CGAffineTransformIdentity;
+                C9SetLabelTransform(label, CGAffineTransformIdentity);
                 CGRect frame = [label.superview convertRect:label.frame toView:root];
                 BOOL above = CGRectGetMaxY(frame) <= CGRectGetMinY(nameFrame) + 4.0 && CGRectGetMinY(nameFrame) - CGRectGetMaxY(frame) < 40.0;
                 if (above && (!status || CGRectGetMaxY(frame) > CGRectGetMaxY([status.superview convertRect:status.frame toView:root]))) status = label;
             }
-            if (![name.font.fontName.lowercaseString containsString:@"thin"]) {
-                name.font = [UIFont systemFontOfSize:name.font.pointSize weight:UIFontWeightThin];
+            if (![name.font.fontName.lowercaseString containsString:@"light"]) {
+                if (!savedFonts) savedFonts = [NSMapTable weakToStrongObjectsMapTable];
+                if (![savedFonts objectForKey:name]) [savedFonts setObject:name.font forKey:name];
+                name.font = [UIFont systemFontOfSize:name.font.pointSize weight:UIFontWeightLight];
             }
-            // iOS 9: name at the top left in a thin font, status line right under it.
-            CGFloat left = 32.0;
+            // iOS 9: both lines centered, the baseline of the status line 31 pt
+            // below that of the name (26 pt on screens narrower than 414 pt).
             CGFloat top = root.safeAreaInsets.top + 18.0;
-            name.transform = C9LeftAlignedTransform(name, root, left, top);
+            C9SetLabelTransform(name, C9CenteredTransform(name, root, top));
             if (!status) return;
-            status.transform = CGAffineTransformIdentity;
-            CGFloat statusTop = top + nameFrame.size.height - 2.0;
-            status.transform = C9LeftAlignedTransform(status, root, left, statusTop);
+            CGFloat statusTop = top + C9BaselineInLabel(name) + (width >= 414.0 ? 31.0 : 26.0) - C9BaselineInLabel(status);
+            C9SetLabelTransform(status, C9CenteredTransform(status, root, statusTop));
         }
     }];
 }
@@ -713,18 +925,31 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
 static NSHashTable<UIView *> *styledRoots;
 
 // Puts everything back as the system had it.
-static void C9RestoreCallScreen(UIView *root) {
-    [objc_getAssociatedObject(root, kBackgroundKey) removeFromSuperview];
-    objc_setAssociatedObject(root, kBackgroundKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [objc_getAssociatedObject(root, kContactsButtonKey) removeFromSuperview];
-    for (UIView *view in C9MovedViews(root)) view.transform = CGAffineTransformIdentity;
-    [C9MovedViews(root) removeAllObjects];
-}
-
 static void C9RestoreAllCallScreens(void) {
     C9RestoreBackgrounds();
-    for (UIView *root in styledRoots) C9RestoreCallScreen(root);
-    [styledRoots removeAllObjects];
+    for (UIView *root in styledRoots) {
+        [objc_getAssociatedObject(root, kBackgroundKey) removeFromSuperview];
+        objc_setAssociatedObject(root, kBackgroundKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [objc_getAssociatedObject(root, kContactsButtonKey) removeFromSuperview];
+        objc_setAssociatedObject(root, kContactsButtonKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        for (UIView *view in C9MovedViews(root)) view.transform = CGAffineTransformIdentity;
+        [C9MovedViews(root) removeAllObjects];
+    }
+    for (UIView *view in savedViews) {
+        if (![view isKindOfClass:[UIControl class]]) continue;
+        C9RemoveRing((UIControl *)view);
+        [objc_getAssociatedObject(view, kIconOverlayKey) removeFromSuperview];
+        objc_setAssociatedObject(view, kIconOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    C9RestoreSavedState();
+}
+
+static void C9StyleNow(UIView *root) {
+    @try {
+        C9StyleCallScreen(root);
+    } @catch (NSException *exception) {
+        C9CallLog(@"styling failed: %@", exception);
+    }
 }
 
 static const void *kStylePendingKey = &kStylePendingKey;
@@ -745,11 +970,17 @@ static void C9ScheduleCallStyling(UIView *root) {
         if (!moduleOn) return;
         if (!styledRoots) styledRoots = [NSHashTable weakObjectsHashTable];
         [styledRoots addObject:view];
-        @try {
-            C9StyleCallScreen(view);
-        } @catch (NSException *exception) {
-            C9CallLog(@"styling failed: %@", exception);
-        }
+        C9StyleNow(view);
+    });
+}
+
+// Tapping Mute, Speaker or Keypad does not always lay out the whole screen, so
+// every styled screen is looked at again: at once, and when animations are over.
+static void C9RestyleSoon(void) {
+    if (!moduleOn || !styledRoots.count) return;
+    for (UIView *root in styledRoots.allObjects) if (root.window) C9ScheduleCallStyling(root);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (UIView *root in styledRoots.allObjects) if (root.window) C9ScheduleCallStyling(root);
     });
 }
 
@@ -760,7 +991,7 @@ static void C9ScheduleCallStyling(UIView *root) {
     NSHashTable<UIView *> *moved = objc_getAssociatedObject(self, kMovedViewsKey);
     if (moved.count) {
         for (UIView *view in moved) {
-            if (view.hidden || view.alpha < 0.01 || !view.userInteractionEnabled || view.window != self.window) continue;
+            if (!C9AcceptsTouches(view, self)) continue;
             CGPoint local = [self convertPoint:point toView:view];
             if (![view pointInside:local withEvent:event]) continue;
             UIView *hit = [view hitTest:local withEvent:event];
@@ -768,6 +999,26 @@ static void C9ScheduleCallStyling(UIView *root) {
         }
     }
     return %orig;
+}
+%end
+
+%hook UIControl
+- (void)setSelected:(BOOL)selected {
+    BOOL changed = self.isSelected != selected;
+    %orig;
+    if (changed && [savedViews objectForKey:self]) C9RestyleSoon();
+}
+%end
+
+%hook UIApplication
+- (void)sendEvent:(UIEvent *)event {
+    %orig;
+    if (event.type != UIEventTypeTouches) return;
+    for (UITouch *touch in event.allTouches) {
+        if (touch.phase != UITouchPhaseEnded) continue;
+        C9RestyleSoon();
+        break;
+    }
 }
 %end
 
@@ -793,16 +1044,27 @@ static void C9ScheduleCallStyling(UIView *root) {
 %end
 
 %ctor {
+    if (C9IsSpringBoard()) {
+        dispatch_async(dispatch_get_main_queue(), ^{ C9StoreIconImages(); });
+        [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            C9StoreIconImages();
+        }];
+        return;
+    }
     if (!C9IsInCallService()) return;
     C9CallReadSettings();
     C9CallLog(@"--- InCallService started, classic9 call module on (background %ld, layout %d, rings %d, icons %d)",
               (long)backgroundMode, classicLayout, classicButtons, classicIcons);
+    C9CallLog(@"icon images: %@", C9SettingData(kIconImagesKey) ? @"from the device" : @"none, drawn in code");
     %init(C9Call);
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        NSString *before = C9CallSettingsSignature();
         C9CallReadSettings();
-        // Turning the module off takes effect at once, without a restart.
-        if (!moduleOn) C9RestoreAllCallScreens();
-        else for (UIView *root in styledRoots) C9RestoreCallScreen(root);
+        // Changes take effect at once, also during a call. Restoring and styling
+        // happen together, so the system layout is not seen in between.
+        if (![before isEqualToString:C9CallSettingsSignature()]) C9RestoreAllCallScreens();
+        if (!moduleOn) return;
+        for (UIView *root in styledRoots.allObjects) if (root.window) C9StyleNow(root);
     }];
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, C9CallDumpArmed,
                                     CFSTR(C9_NOTIFY_CALL_DUMP_ARM), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);

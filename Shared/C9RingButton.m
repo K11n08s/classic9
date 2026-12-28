@@ -105,6 +105,12 @@ void C9SendRingToBack(UIControl *button) {
     }
 }
 
+void C9RemoveRing(UIControl *button) {
+    CAShapeLayer *ring = objc_getAssociatedObject(button, kRingLayerKey);
+    [ring removeFromSuperlayer];
+    objc_setAssociatedObject(button, kRingLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 void C9SetRingFilled(UIControl *button, BOOL filled, BOOL animated) {
     C9SetRingFilledAlpha(button, filled, 0.9, animated);
 }

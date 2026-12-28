@@ -32,7 +32,7 @@ SlideToUnlock17x packages.
 - **Music Player** – iOS 9 style lock screen player: progress, title, artist,
   transport buttons, volume and large artwork. Hides the stock player and the clock
   while music is loaded.
-- **Call** – iOS 9 in-call screen: name above the status line in a thin font, ring
+- **Call** – iOS 9 in-call screen: name centered above the status line in a light font, ring
   buttons in the iOS 9 order (with Contacts back in the sixth place) in the middle of
   the screen, the End button alone at the bottom and your lock screen wallpaper
   blurred behind, picked up automatically. Buttons are
@@ -58,6 +58,7 @@ Settings live in the Settings app. Turning a module on or off needs a respring.
 ```
 Shared/            settings, helpers, ring buttons, notification tracker
 Modules/<Name>/    one folder per module
+Resources/iOS9/    original iOS 9 images, one folder per module
 Prefs/             settings bundle used by every package
 Packages/<name>/   control file, filter and module list for each package
 build.sh           builds packages into dist/
