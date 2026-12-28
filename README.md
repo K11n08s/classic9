@@ -44,7 +44,9 @@ SlideToUnlock17x packages.
   Show Siri Captions in the iOS Siri settings.
 - **Volume HUD** – the iOS 9 volume box in the middle of the screen, with the iOS 9
   speaker, segment bar and light blur, turned with the app in landscape. The
-  Ring/Silent switch shows it too, without the Dynamic Island indicator.
+  Ring/Silent switch shows it too, without the Dynamic Island indicator. PNG files
+  named `speaker`, `mute`, `ringer` and `ringer-silence` in
+  `/var/mobile/Library/classic9/Volume/` replace the drawn icons.
 - **Lock Sound** – plays the iOS 9 lock sound. A file at
   `/var/mobile/Library/classic9/lock.caf` (`.wav` and `.m4a` work too) replaces it.
 

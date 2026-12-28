@@ -14,7 +14,8 @@
 static const NSInteger kSegments = 16;
 static const CGFloat kHUDSize = 155.0;
 static const NSTimeInterval kVisibleTime = 1.5;
-static const NSTimeInterval kFadeTime = 0.4;
+static const NSTimeInterval kFadeTime = 1.0;
+static const NSTimeInterval kSegmentFadeTime = 0.75;
 
 static NSString *volumeTitle;
 static NSString *ringerTitle;
@@ -39,6 +40,7 @@ static void C9VolumeReadSettings(void) {
 + (instancetype)sharedAVSystemController;
 - (BOOL)setAttribute:(id)value forKey:(NSString *)key error:(NSError **)error;
 - (BOOL)getActiveCategoryVolume:(float *)volume andName:(NSString **)name;
+- (BOOL)getVolume:(float *)volume forCategory:(NSString *)category;
 @end
 
 @interface SBVolumeControl : NSObject
@@ -48,15 +50,42 @@ static void C9VolumeReadSettings(void) {
 @end
 
 
+#pragma mark - Icons
+
+// The icons are drawn in code. Images of your own in
+// /var/mobile/Library/classic9/Volume/ (speaker.png, mute.png, ringer.png,
+// ringer-silence.png, black on transparent) replace them. Looked up again
+// after every settings change.
+static NSMutableDictionary<NSString *, UIImage *> *iconCache;
+
+static UIImage *C9HUDIcon(NSString *name) {
+    if (!iconCache) iconCache = [NSMutableDictionary dictionary];
+    UIImage *icon = iconCache[name];
+    if (icon) return icon;
+    BOOL bell = [name hasPrefix:@"ringer"];
+    NSString *path = [NSString stringWithFormat:@"/var/mobile/Library/classic9/Volume/%@.png", name];
+    CGImageRef image = [UIImage imageWithContentsOfFile:path].CGImage;
+    // Whatever its resolution, the image is shown at the size of the original.
+    CGFloat scale = image ? CGImageGetWidth(image) / (bell ? 69.0 : 77.0) : 0.0;
+    if (scale > 0.0 && CGImageGetHeight(image) / scale <= 90.0) {
+        icon = [[UIImage imageWithCGImage:image scale:scale orientation:UIImageOrientationUp] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    } else {
+        icon = bell ? C9HUDBellIcon([name isEqualToString:@"ringer-silence"]) : C9HUDSpeakerIcon([name isEqualToString:@"mute"]);
+    }
+    iconCache[name] = icon;
+    return icon;
+}
+
 #pragma mark - HUD
 
 @interface C9VolumeHUDView : UIView
 - (void)showVolume:(float)volume ringer:(BOOL)ringer;
-- (void)showRingerSwitch:(BOOL)silent;
+// ringerVolume below zero: not known, so no bar.
+- (void)showRingerSwitch:(BOOL)silent ringerVolume:(float)ringerVolume;
 // Shown at once, as on iOS 9.
 - (void)appear;
-// Call inside an animation block: the blur and the content fade together.
-- (void)fade;
+// Animates everything away, then calls the block.
+- (void)fadeWithCompletion:(void (^)(void))completion;
 @end
 
 static UIColor *C9HUDInk(void) {
@@ -68,17 +97,30 @@ static void C9StopAnimations(UIView *view) {
     for (UIView *subview in view.subviews) C9StopAnimations(subview);
 }
 
-// Measured from screenshots of the iOS 9 HUD: a 155 pt light blur, a regular
-// 16 pt title, the icon, and a 129 x 7 pt dark track holding 16 white cells of
-// 7 x 5 pt with 1 pt between them.
+// Sizes, positions and timing are those of the iOS 9.3.5 HUD: a 155 pt light
+// blur with 9 pt corners, a bold 16 pt title, the icon 3 pt below the middle, a
+// 129 x 7 pt track holding 16 white cells of 7 x 5 pt, and a 14 pt second line.
 @implementation C9VolumeHUDView {
     UIVisualEffectView *_background;
     UIBlurEffect *_blur;
     UIView *_content;
     UILabel *_title;
+    UILabel *_subtitle;
     UIImageView *_icon;
     UIView *_track;
+    UIView *_segmentHolder;
     NSArray<UIView *> *_segments;
+}
+
+- (UILabel *)addLabelWithFont:(UIFont *)font {
+    UILabel *label = [[UILabel alloc] init];
+    label.font = font;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.textColor = C9HUDInk();
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.6;
+    [_content addSubview:label];
+    return label;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -97,13 +139,8 @@ static void C9StopAnimations(UIView *view) {
         _content = [[UIView alloc] init];
         [_background.contentView addSubview:_content];
 
-        _title = [[UILabel alloc] init];
-        _title.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
-        _title.textAlignment = NSTextAlignmentCenter;
-        _title.textColor = C9HUDInk();
-        _title.adjustsFontSizeToFitWidth = YES;
-        _title.minimumScaleFactor = 0.6;
-        [_content addSubview:_title];
+        _title = [self addLabelWithFont:[UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold]];
+        _subtitle = [self addLabelWithFont:[UIFont systemFontOfSize:14.0]];
 
         _icon = [[UIImageView alloc] init];
         _icon.tintColor = C9HUDInk();
@@ -113,11 +150,13 @@ static void C9StopAnimations(UIView *view) {
         _track.backgroundColor = C9HUDInk();
         [_content addSubview:_track];
 
+        _segmentHolder = [[UIView alloc] init];
+        [_content addSubview:_segmentHolder];
         NSMutableArray *segments = [NSMutableArray array];
         for (NSInteger i = 0; i < kSegments; i++) {
             UIView *segment = [[UIView alloc] init];
             segment.backgroundColor = [UIColor whiteColor];
-            [_track addSubview:segment];
+            [_segmentHolder addSubview:segment];
             [segments addObject:segment];
         }
         _segments = segments;
@@ -129,27 +168,50 @@ static void C9StopAnimations(UIView *view) {
     [super layoutSubviews];
     _background.frame = self.bounds;
     _content.frame = self.bounds;
-    _icon.frame = self.bounds;
-    _title.frame = CGRectMake(8, 9, kHUDSize - 16, 22);
-    _track.frame = CGRectMake(13, 132, 129, 7);
+    _title.frame = CGRectMake(8, 10, kHUDSize - 16, 19);
+    _subtitle.frame = CGRectMake(8, 126, kHUDSize - 16, 17);
+    CGFloat scale = UIScreen.mainScreen.scale;
+    _track.frame = CGRectMake(13, 148.0 - round(15.5 * scale) / scale, 129, 7);
+    _segmentHolder.frame = _track.frame;
     for (NSInteger i = 0; i < kSegments; i++) _segments[i].frame = CGRectMake(1 + i * 8, 1, 7, 5);
 }
 
-- (void)showVolume:(float)volume ringer:(BOOL)ringer {
+- (void)setTitle:(NSString *)title subtitle:(NSString *)subtitle icon:(NSString *)icon {
     _title.hidden = !showTitle;
-    _title.text = ringer ? ringerTitle : volumeTitle;
-    _icon.image = ringer ? C9HUDBellIcon(kHUDSize, volume <= 0.001) : C9HUDSpeakerIcon(kHUDSize, volume <= 0.001 ? 0 : 3);
-    NSInteger filled = (NSInteger)lroundf(volume * kSegments);
-    for (NSInteger i = 0; i < kSegments; i++) _segments[i].hidden = i >= filled;
-    _track.hidden = NO;
+    _title.text = title;
+    _subtitle.hidden = !showTitle || !subtitle;
+    _subtitle.text = subtitle;
+    UIImage *image = C9HUDIcon(icon);
+    CGSize size = image.size;
+    _icon.image = image;
+    _icon.frame = CGRectMake(floor((kHUDSize - size.width) / 2.0), round((kHUDSize - size.height) / 2.0) + 3.0, size.width, size.height);
 }
 
-// The Ring/Silent switch: a bell (crossed out when silent) and a title, no bar.
-- (void)showRingerSwitch:(BOOL)silent {
-    _title.hidden = !showTitle;
-    _title.text = silent ? silentTitle : ringerTitle;
-    _icon.image = C9HUDBellIcon(kHUDSize, silent);
-    _track.hidden = YES;
+// Below zero: no bar.
+- (void)setProgress:(float)progress {
+    _track.hidden = progress < 0.0f;
+    _segmentHolder.hidden = _track.hidden;
+    NSInteger filled = [self filledSegments:progress];
+    for (NSInteger i = 0; i < kSegments; i++) _segments[i].hidden = i >= filled;
+}
+
+// Only full steps count. The small extra covers rounding in the volume value.
+- (NSInteger)filledSegments:(float)volume {
+    return (NSInteger)floorf(volume * kSegments + 0.05f);
+}
+
+- (void)showVolume:(float)volume ringer:(BOOL)ringer {
+    // iOS 9 crossed the speaker out below the first step, but never the bell.
+    NSString *icon = ringer ? @"ringer" : ([self filledSegments:volume] < 1 ? @"mute" : @"speaker");
+    [self setTitle:ringer ? ringerTitle : volumeTitle subtitle:nil icon:icon];
+    [self setProgress:volume];
+}
+
+// The Ring/Silent switch. Ring shows the ringer volume; Silent shows a second
+// line in place of the bar.
+- (void)showRingerSwitch:(BOOL)silent ringerVolume:(float)ringerVolume {
+    [self setTitle:ringerTitle subtitle:silent ? silentTitle : nil icon:silent ? @"ringer-silence" : @"ringer"];
+    [self setProgress:silent ? -1.0f : ringerVolume];
 }
 
 - (void)appear {
@@ -158,12 +220,21 @@ static void C9StopAnimations(UIView *view) {
     [UIView performWithoutAnimation:^{
         self->_background.effect = self->_blur;
         self->_content.alpha = 1.0;
+        self->_segmentHolder.alpha = 1.0;
     }];
 }
 
-- (void)fade {
-    _background.effect = nil;
-    _content.alpha = 0.0;
+- (void)fadeWithCompletion:(void (^)(void))completion {
+    [UIView animateWithDuration:kFadeTime animations:^{
+        self->_background.effect = nil;
+        self->_content.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        completion();
+    }];
+    // The white cells go a little faster than the rest.
+    [UIView animateWithDuration:kSegmentFadeTime animations:^{
+        self->_segmentHolder.alpha = 0.0;
+    }];
 }
 
 @end
@@ -232,7 +303,7 @@ static void C9PlaceHUD(void) {
     hudView.transform = CGAffineTransformMakeRotation(placedAngle);
 }
 
-// Keeps the HUD in the middle. UIKit lays this view out inside its rotation
+// Keeps the HUD in the middle (5 pt higher in portrait, as on iOS 9). UIKit lays this view out inside its rotation
 // animation, so the HUD turns on the spot instead of drifting to an edge.
 @interface C9HUDContainerView : UIView
 @end
@@ -240,7 +311,8 @@ static void C9PlaceHUD(void) {
 @implementation C9HUDContainerView
 - (void)layoutSubviews {
     [super layoutSubviews];
-    hudView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    CGFloat raise = self.bounds.size.height > self.bounds.size.width ? 5.0 : 0.0;
+    hudView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds) - raise);
 }
 @end
 
@@ -315,9 +387,7 @@ static void C9PresentHUD(void) {
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kVisibleTime * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (token != showToken) return;
-        [UIView animateWithDuration:kFadeTime delay:0.0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
-            [hudView fade];
-        } completion:^(BOOL finished) {
+        [hudView fadeWithCompletion:^{
             if (token != showToken) return;
             hudWindow.hidden = YES;
             [angleTimer invalidate];
@@ -334,7 +404,12 @@ static void C9ShowHUD(float volume, BOOL ringer) {
 
 static void C9ShowRingerSwitch(BOOL silent) {
     if (!C9PrepareHUD()) return;
-    [hudView showRingerSwitch:silent];
+    float ringerVolume = -1.0f;
+    AVSystemController *controller = [NSClassFromString(@"AVSystemController") respondsToSelector:@selector(sharedAVSystemController)]
+        ? [NSClassFromString(@"AVSystemController") sharedAVSystemController] : nil;
+    if ([controller respondsToSelector:@selector(getVolume:forCategory:)] &&
+        ![controller getVolume:&ringerVolume forCategory:@"Ringtone"]) ringerVolume = -1.0f;
+    [hudView showRingerSwitch:silent ringerVolume:ringerVolume];
     C9PresentHUD();
 }
 
@@ -524,6 +599,7 @@ static void C9HookRingerIndicator(void) {
         C9ShowRingerSwitch(state == 0);
     });
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        [iconCache removeAllObjects];
         C9VolumeReadSettings();
     }];
 }

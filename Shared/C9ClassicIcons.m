@@ -108,68 +108,81 @@ UIImage *C9CallIcon(NSString *name, CGFloat size) {
 
 #pragma mark - Volume HUD
 
-// Both icons are drawn over the whole HUD, with every number a fraction of its
-// side, as measured from screenshots of the iOS 9 HUD.
-
-// A filled speaker and three waves around one center.
-UIImage *C9HUDSpeakerIcon(CGFloat side, NSInteger waves) {
-    return C9Render(CGSizeMake(side, side), ^(CGFloat w, CGFloat h) {
-        UIBezierPath *speaker = [UIBezierPath bezierPath];
-        [speaker moveToPoint:CGPointMake(w * 0.2505, h * 0.461)];
-        [speaker addLineToPoint:CGPointMake(w * 0.3385, h * 0.461)];
-        [speaker addLineToPoint:CGPointMake(w * 0.443, h * 0.382)];
-        [speaker addLineToPoint:CGPointMake(w * 0.443, h * 0.659)];
-        [speaker addLineToPoint:CGPointMake(w * 0.3385, h * 0.580)];
-        [speaker addLineToPoint:CGPointMake(w * 0.2505, h * 0.580)];
-        [speaker closePath];
-        [speaker fill];
-
-        CGPoint c = CGPointMake(w * 0.407, h * 0.5205);
-        const CGFloat radii[3] = {0.129, 0.219, 0.310};
-        const CGFloat degrees[3] = {41.4, 38.6, 38.8};
-        for (NSInteger i = 0; i < MIN(waves, 3); i++) {
-            CGFloat a = degrees[i] * M_PI / 180.0;
-            UIBezierPath *wave = C9Line(w * 0.0185);
-            [wave addArcWithCenter:c radius:w * radii[i] startAngle:-a endAngle:a clockwise:YES];
-            [wave stroke];
-        }
+// Fitted to the iOS 9 HUD glyphs. The numbers are in units of 1/3 pt, so the
+// speaker takes 77 x 63 pt and the bell 69 x 80 pt.
+static UIImage *C9HUDRender(CGFloat width, CGFloat height, void (^draw)(void)) {
+    return C9Render(CGSizeMake(width, height), ^(CGFloat w, CGFloat h) {
+        CGContextScaleCTM(UIGraphicsGetCurrentContext(), 1.0 / 3.0, 1.0 / 3.0);
+        draw();
     });
 }
 
-// An outlined bell with a small knob on top and a filled clapper below.
-UIImage *C9HUDBellIcon(CGFloat side, BOOL silent) {
-    return C9Render(CGSizeMake(side, side), ^(CGFloat w, CGFloat h) {
-        CGPoint (^at)(CGFloat, CGFloat) = ^CGPoint(CGFloat x, CGFloat y) { return CGPointMake(w * x, h * y); };
-        UIBezierPath *bell = C9Line(w * 0.0175);
-        [bell moveToPoint:at(0.5, 0.313)];
-        [bell addCurveToPoint:at(0.634, 0.445) controlPoint1:at(0.580, 0.313) controlPoint2:at(0.634, 0.372)];
-        [bell addCurveToPoint:at(0.7115, 0.6885) controlPoint1:at(0.634, 0.560) controlPoint2:at(0.640, 0.622)];
-        [bell addLineToPoint:at(0.2885, 0.6885)];
-        [bell addCurveToPoint:at(0.366, 0.445) controlPoint1:at(0.360, 0.622) controlPoint2:at(0.366, 0.560)];
-        [bell addCurveToPoint:at(0.5, 0.313) controlPoint1:at(0.366, 0.372) controlPoint2:at(0.420, 0.313)];
+// A line with square cut ends and a gap along both sides.
+static void C9HUDSlash(CGPoint from, CGPoint to) {
+    UIBezierPath *slash = [UIBezierPath bezierPath];
+    [slash moveToPoint:from];
+    [slash addLineToPoint:to];
+    slash.lineCapStyle = kCGLineCapSquare;
+    slash.lineWidth = 20.2;
+    [slash strokeWithBlendMode:kCGBlendModeClear alpha:1.0];
+    slash.lineCapStyle = kCGLineCapButt;
+    slash.lineWidth = 9.0;
+    [slash stroke];
+}
+
+// A filled speaker and three waves; crossed out when the volume is off.
+UIImage *C9HUDSpeakerIcon(BOOL muted) {
+    return C9HUDRender(77, 63, ^{
+        const CGFloat cy = 94.5;
+        UIBezierPath *speaker = C9Line(4.4);
+        [speaker moveToPoint:CGPointMake(2.2, cy - 26.2)];
+        [speaker addLineToPoint:CGPointMake(41.4, cy - 26.2)];
+        [speaker addLineToPoint:CGPointMake(87.8, cy - 62.1)];
+        [speaker addLineToPoint:CGPointMake(87.8, cy + 62.1)];
+        [speaker addLineToPoint:CGPointMake(41.4, cy + 26.2)];
+        [speaker addLineToPoint:CGPointMake(2.2, cy + 26.2)];
+        [speaker closePath];
+        [speaker fill];
+        [speaker stroke];
+
+        const CGFloat centers[3] = {75.1, 77.7, 74.65};
+        const CGFloat radii[3] = {58.0, 97.1, 142.2};
+        const CGFloat angles[3] = {0.71, 0.69, 0.68};
+        for (NSInteger i = 0; i < 3; i++) {
+            UIBezierPath *wave = C9Line(10.5);
+            [wave addArcWithCenter:CGPointMake(centers[i], cy) radius:radii[i] startAngle:-angles[i] endAngle:angles[i] clockwise:YES];
+            [wave stroke];
+        }
+        if (muted) C9HUDSlash(CGPointMake(4.4, 7.5), CGPointMake(227.2, 185.1));
+    });
+}
+
+// An outlined bell with a knob on top and a filled clapper below; crossed out
+// when silent.
+UIImage *C9HUDBellIcon(BOOL silent) {
+    return C9HUDRender(69, 80, ^{
+        const CGFloat x = 103.5;
+        UIBezierPath *bell = C9Line(9.0);
+        [bell moveToPoint:CGPointMake(x, 22.4)];
+        [bell addCurveToPoint:CGPointMake(x + 63.1, 86.1) controlPoint1:CGPointMake(x + 35.5, 22.4) controlPoint2:CGPointMake(x + 63.1, 50.2)];
+        [bell addCurveToPoint:CGPointMake(x + 98.5, 196.5) controlPoint1:CGPointMake(x + 62.4, 150.2) controlPoint2:CGPointMake(x + 72.4, 170.4)];
+        [bell addLineToPoint:CGPointMake(x - 98.5, 196.5)];
+        [bell addCurveToPoint:CGPointMake(x - 63.1, 86.1) controlPoint1:CGPointMake(x - 72.4, 170.4) controlPoint2:CGPointMake(x - 62.4, 150.2)];
+        [bell addCurveToPoint:CGPointMake(x, 22.4) controlPoint1:CGPointMake(x - 63.1, 50.2) controlPoint2:CGPointMake(x - 35.5, 22.4)];
         [bell closePath];
         [bell stroke];
 
-        UIBezierPath *knob = C9Line(w * 0.031);
-        [knob moveToPoint:at(0.5, 0.295)];
-        [knob addLineToPoint:at(0.5, 0.311)];
+        UIBezierPath *knob = C9Line(14.3);
+        [knob moveToPoint:CGPointMake(x, 12.7)];
+        [knob addLineToPoint:CGPointMake(x, 19.0)];
         [knob stroke];
 
         UIBezierPath *clapper = [UIBezierPath bezierPath];
-        [clapper moveToPoint:at(0.4515, 0.711)];
-        [clapper addCurveToPoint:at(0.5, 0.755) controlPoint1:at(0.4515, 0.740) controlPoint2:at(0.475, 0.755)];
-        [clapper addCurveToPoint:at(0.5485, 0.711) controlPoint1:at(0.525, 0.755) controlPoint2:at(0.5485, 0.740)];
+        [clapper moveToPoint:CGPointMake(x - 22.5, 207)];
+        [clapper addCurveToPoint:CGPointMake(x, 228) controlPoint1:CGPointMake(x - 22.5, 218.6) controlPoint2:CGPointMake(x - 12.4, 228)];
+        [clapper addCurveToPoint:CGPointMake(x + 22.5, 207) controlPoint1:CGPointMake(x + 12.4, 228) controlPoint2:CGPointMake(x + 22.5, 218.6)];
         [clapper closePath];
         [clapper fill];
-
-        if (silent) {
-            // Cut a gap around the slash, then draw it.
-            for (NSInteger pass = 0; pass < 2; pass++) {
-                UIBezierPath *slash = C9Line(w * (pass == 0 ? 0.052 : 0.0175));
-                [slash moveToPoint:at(0.325, 0.300)];
-                [slash addLineToPoint:at(0.655, 0.755)];
-                [slash strokeWithBlendMode:pass == 0 ? kCGBlendModeClear : kCGBlendModeNormal alpha:1.0];
-            }
-        }
+        if (silent) C9HUDSlash(CGPointMake(35.8, 2.45), CGPointMake(171.1, 236.9));
     });
 }

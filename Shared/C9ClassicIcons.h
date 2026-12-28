@@ -7,7 +7,6 @@
 // Call buttons: @"mute", @"keypad", @"speaker", @"add", @"facetime", @"contacts".
 FOUNDATION_EXTERN UIImage *C9CallIcon(NSString *name, CGFloat size);
 
-// Volume HUD: images as large as the HUD itself (side x side), with the icon in
-// its place. waves: 0 (muted) to 3.
-FOUNDATION_EXTERN UIImage *C9HUDSpeakerIcon(CGFloat side, NSInteger waves);
-FOUNDATION_EXTERN UIImage *C9HUDBellIcon(CGFloat side, BOOL silent);
+// Volume HUD: a 77 x 63 pt speaker and a 69 x 80 pt bell.
+FOUNDATION_EXTERN UIImage *C9HUDSpeakerIcon(BOOL muted);
+FOUNDATION_EXTERN UIImage *C9HUDBellIcon(BOOL silent);
