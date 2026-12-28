@@ -1,0 +1,11 @@
+Package: com.classic9
+Name: classic9
+Version: 2.8.1
+Architecture: iphoneos-arm64
+Description: The iOS 9 experience for iOS 15-17: slide to unlock, clock, notifications, passcode keypad, music player, lock sound, call screen, Siri and volume HUD. All modules in one package.
+Maintainer: classic9
+Author: classic9
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)
+Conflicts: com.classic9.slider, com.classic9.clock, com.classic9.notifications, com.classic9.passcode, com.classic9.music, com.classic9.locksound, com.classic9.call, com.classic9.siri, com.classic9.volume, com.stu17x.slidetounlock17x, com.stu17x.slider, com.stu17x.notifications, com.stu17x.locksound
+Replaces: com.classic9.slider, com.classic9.clock, com.classic9.notifications, com.classic9.passcode, com.classic9.music, com.classic9.locksound, com.classic9.call, com.classic9.siri, com.classic9.volume, com.stu17x.slidetounlock17x, com.stu17x.slider, com.stu17x.notifications, com.stu17x.locksound

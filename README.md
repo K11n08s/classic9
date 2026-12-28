@@ -40,7 +40,8 @@ SlideToUnlock17x packages.
 - **Siri** – Siri covers the screen with a dark blur, a thin greeting and the
   blue, red and green iOS 9 waveform, which moves with your voice. The iOS 17 orb
   is hidden. What you say and Siri's answers are written at the top in large thin
-  white text, without the iOS 17 bubbles.
+  white text, without the iOS 17 platter. For written answers, turn on Always
+  Show Siri Captions in the iOS Siri settings.
 - **Volume HUD** – the iOS 9 volume box in the middle of the screen, with the iOS 9
   speaker, segment bar and light blur, turned with the app in landscape. The
   Ring/Silent switch shows it too, without the Dynamic Island indicator.

@@ -1,13 +1,18 @@
 // Siri module: full-screen iOS 9 style Siri.
 // iOS 17 shows Siri as a small glowing orb over whatever is on screen. iOS 9
 // covered the whole screen with a dark blur, greeted you with centered thin
-// text and drew a colorful wave at the bottom. Siri's own window lives in
-// SpringBoard; this module puts that backdrop underneath its content.
+// text and drew a colorful wave at the bottom. The window and the orb live in
+// SpringBoard, where this module adds the backdrop; the texts and cards are
+// drawn by SiriViewService, where the module restyles them.
 
 #import "C9Core.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
 #import <notify.h>
+#import <objc/message.h>
+#import <signal.h>
+#import <sys/sysctl.h>
 #import <substrate.h>
 
 static NSString *promptText;
@@ -280,7 +285,6 @@ static UIView *C9SiriBackdrop(UIWindow *window) {
 
     UILabel *prompt = [[UILabel alloc] init];
     prompt.tag = 1;
-    objc_setAssociatedObject(prompt, &kBackdropKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     prompt.numberOfLines = 0;
     prompt.textColor = [UIColor whiteColor];
     prompt.font = [UIFont systemFontOfSize:30 weight:UIFontWeightLight];
@@ -293,6 +297,20 @@ static UIView *C9SiriBackdrop(UIWindow *window) {
 
     objc_setAssociatedObject(window, kBackdropKey, backdrop, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return backdrop;
+}
+
+static __weak UILabel *currentPrompt;
+
+// Siri's text takes the place of the greeting as soon as there is some.
+static void C9HidePrompt(void) {
+    UILabel *prompt = currentPrompt;
+    if (!prompt) return;
+    // The fade that is already waiting has set alpha to 0; start from what is seen.
+    CGFloat seen = prompt.layer.presentationLayer ? prompt.layer.presentationLayer.opacity : prompt.alpha;
+    if (seen < 0.01) return;
+    [prompt.layer removeAllAnimations];
+    prompt.alpha = seen;
+    [UIView animateWithDuration:0.2 animations:^{ prompt.alpha = 0.0; }];
 }
 
 static void C9LayoutSiriBackdrop(UIWindow *window, BOOL justShown) {
@@ -318,6 +336,7 @@ static void C9LayoutSiriBackdrop(UIWindow *window, BOOL justShown) {
 
     if (justShown) {
         // The greeting gives way after a moment, as Siri starts listening.
+        currentPrompt = prompt;
         prompt.alpha = 1.0;
         [UIView animateWithDuration:0.4 delay:3.0 options:0 animations:^{ prompt.alpha = 0.0; } completion:nil];
         backdrop.alpha = 0.0;
@@ -325,8 +344,7 @@ static void C9LayoutSiriBackdrop(UIWindow *window, BOOL justShown) {
     }
 }
 
-// The iOS 17 Siri orb. Siri's interface is drawn in its own process, so the
-// module also loads there; any view whose class name mentions an orb is hidden.
+// The iOS 17 Siri orb: any view whose class name mentions an orb is hidden.
 static BOOL C9IsOrbView(UIView *view) {
     static NSMutableDictionary<NSString *, NSNumber *> *cache;
     if (!cache) cache = [NSMutableDictionary dictionary];
@@ -339,151 +357,331 @@ static BOOL C9IsOrbView(UIView *view) {
     return known.boolValue;
 }
 
+#pragma mark - Log
+
+// What the module found and did, for problems that only show on a device:
+// /var/mobile/Documents/classic9-siri-log.txt
+// Siri's interface runs in SiriViewService, which may not write to Documents,
+// so it leaves its part in its temporary folder and SpringBoard collects it.
+// Only the length of texts is logged, never what was said.
+static NSString *const kSiriPartName = @"classic9-siri-part.txt";
+#define C9_NOTIFY_SIRI_FILES "com.classic9/siriFiles"
+#define C9_NOTIFY_SIRI_TEXT  "com.classic9/siriText"
+
+static BOOL logEnabled;
+static NSMutableArray<NSString *> *logLines;
+
+static void C9SiriLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void C9SiriLog(NSString *format, ...) {
+    if (!logEnabled) return;
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    static NSDateFormatter *formatter;
+    if (!formatter) {
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.dateFormat = @"HH:mm:ss.SSS";
+    }
+    if (!logLines) logLines = [NSMutableArray array];
+    [logLines addObject:[NSString stringWithFormat:@"%@ %@", [formatter stringFromDate:[NSDate date]], message]];
+    if (logLines.count > 200) [logLines removeObjectsInRange:NSMakeRange(0, logLines.count - 200)];
+}
+
+static void C9DescribeSiriView(UIView *view, NSInteger depth, NSMutableString *out) {
+    if (!view || depth > 40) return;
+    CGRect f = view.frame;
+    [out appendFormat:@"%@%@ (%.0f,%.0f,%.0f,%.0f)", [@"" stringByPaddingToLength:depth withString:@" " startingAtIndex:0],
+        NSStringFromClass([view class]), f.origin.x, f.origin.y, f.size.width, f.size.height];
+    if (view.hidden) [out appendString:@" hidden"];
+    if (view.alpha < 0.99) [out appendFormat:@" alpha=%.2f", view.alpha];
+    if (view.clipsToBounds) [out appendString:@" clips"];
+    if (!CGAffineTransformIsIdentity(view.transform)) [out appendFormat:@" moved=%.0f,%.0f", view.transform.tx, view.transform.ty];
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *label = (UILabel *)view;
+        [out appendFormat:@" length=%lu font=%@/%.1f", (unsigned long)label.text.length, label.font.fontName, label.font.pointSize];
+    }
+    [out appendString:@"\n"];
+    if (view.hidden) return;
+    for (UIView *subview in view.subviews) C9DescribeSiriView(subview, depth + 1, out);
+}
+
+// Siri process: writes its part and tells SpringBoard.
+static void C9WriteSiriPart(NSString *layout) {
+    if (!logEnabled) return;
+    NSMutableString *out = [NSMutableString stringWithFormat:@"written %@\n%@", [NSDate date], [logLines componentsJoinedByString:@"\n"] ?: @""];
+    if (layout) [out appendFormat:@"\n\n%@", layout];
+    [out writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:kSiriPartName] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    notify_post(C9_NOTIFY_SIRI_FILES);
+}
+
+// SpringBoard: joins its own lines and the part of the Siri process.
+static void C9WriteSiriLog(void) {
+    if (!logEnabled) return;
+    NSMutableArray<NSString *> *folders = [NSMutableArray array];
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    if ([proxyClass respondsToSelector:factory]) {
+        id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.SiriViewService");
+        SEL container = NSSelectorFromString(@"dataContainerURL");
+        NSURL *url = [proxy respondsToSelector:container] ? ((id (*)(id, SEL))objc_msgSend)(proxy, container) : nil;
+        if (url.path) [folders addObject:[url.path stringByAppendingPathComponent:@"tmp"]];
+    }
+    [folders addObjectsFromArray:@[@"/var/mobile/tmp", @"/tmp", NSTemporaryDirectory()]];
+    NSString *part = nil;
+    for (NSString *folder in folders) {
+        part = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:kSiriPartName] encoding:NSUTF8StringEncoding error:nil];
+        if (part) break;
+    }
+    NSString *text = [NSString stringWithFormat:@"classic9 Siri log\niOS %@\n%@\n\n=== SpringBoard ===\n%@\n\n=== Siri process ===\n%@\n",
+        UIDevice.currentDevice.systemVersion, [NSDate date], [logLines componentsJoinedByString:@"\n"] ?: @"",
+        part ?: [NSString stringWithFormat:@"nothing found in:\n%@", [folders componentsJoinedByString:@"\n"]]];
+    [text writeToFile:@"/var/mobile/Documents/classic9-siri-log.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 #pragma mark - iOS 9 text
 
-// iOS 17 shows what you said, and Siri's spoken answer, in small gray bubbles
-// at the bottom. iOS 9 wrote them straight onto the dark background in large
-// thin white text at the top of the screen. A bubble is a rounded view (or a
-// platter) holding exactly one label; snippets with several labels, such as
-// weather cards, are left alone.
+// iOS 17 shows what you said and Siri's answer in a gray platter above the
+// orb. iOS 9 wrote them straight onto the dark background in large thin white
+// text at the top. Both live in SiriViewService:
+//   SiriSharedUICompactView
+//     SiriSharedUICompactResultView          cards, such as the weather
+//     SiriSharedUICompactConversationView
+//       PLPlatterView                        the gray background
+//         ...UserUtteranceView               what you said: SUICStreamingTextView
+//         ...ServerUtteranceView             the answer: one label per sentence
+// Siri measures both texts with the fonts asked for below, so changing the
+// font there also gives them the right size. Snippets keep the platter, and
+// StandBy ("ambient") is left alone.
+@interface SiriSharedUICompactConversationView : UIView
+- (NSArray *)conversationSnippetViews;
+- (NSArray *)serverUtterances;
+- (BOOL)isInAmbient;
+@end
+@interface SiriSharedUICompactServerUtteranceView : UIView
+- (BOOL)isInAmbient;
+@end
+@interface SiriSharedUICompactUserUtteranceView : UIView
+- (BOOL)isInAmbient;
+@end
+@interface SiriSharedUICompactView : UIView
+- (UIView *)snippetView;
+- (UIView *)conversationView;
+@end
+@interface SUICStreamingTextView : UIView
+- (NSString *)text;
+- (void)setFont:(UIFont *)font;
+- (void)setTextColor:(UIColor *)color;
+- (void)setStartTextColor:(UIColor *)color;
+- (void)setEndTextColor:(UIColor *)color;
+@end
+@interface PLPlatterView : UIView
+- (UIView *)backgroundView;
+- (void)setHasShadow:(BOOL)hasShadow;
+@end
+
 static BOOL textAtTop;
-static const void *kBubbleKey = &kBubbleKey;
+static const void *kPlatterClearedKey = &kPlatterClearedKey;
 static const CGFloat kSiriTextSize = 28.0;
 
-static BOOL C9InSiriUI(UIView *view) {
+static UIFont *C9SiriTextFont(void) {
+    return [UIFont systemFontOfSize:kSiriTextSize weight:UIFontWeightLight];
+}
+
+static BOOL C9InAmbient(id view) {
+    return [view respondsToSelector:@selector(isInAmbient)] && [view isInAmbient];
+}
+
+static BOOL C9HasSiriText(SiriSharedUICompactConversationView *view) {
+    if ([view respondsToSelector:@selector(serverUtterances)] && view.serverUtterances.count) return YES;
+    id stream = C9ObjectIvar(C9ObjectIvar(view, "_userUtteranceView"), "_streamingTextView");
+    NSString *text = [stream respondsToSelector:@selector(text)] ? [stream text] : nil;
+    return [text isKindOfClass:[NSString class]] && text.length;
+}
+
+// Plain text only: no snippets inside the platter and not in StandBy.
+static BOOL C9IsPlainConversation(SiriSharedUICompactConversationView *view) {
+    if (C9InAmbient(view)) return NO;
+    return ![view respondsToSelector:@selector(conversationSnippetViews)] || view.conversationSnippetViews.count == 0;
+}
+
+static BOOL C9ShowsResultCard(UIView *view) {
+    for (UIView *parent = view.superview; parent; parent = parent.superview) {
+        if (![parent respondsToSelector:@selector(snippetView)] || ![parent respondsToSelector:@selector(conversationView)]) continue;
+        UIView *card = [(SiriSharedUICompactView *)parent snippetView];
+        return card && !card.hidden && card.window && card.bounds.size.height > 1.0;
+    }
+    return NO;
+}
+
+// Hides the gray platter behind plain text and brings it back for snippets.
+static void C9UpdatePlatter(SiriSharedUICompactConversationView *view) {
+    PLPlatterView *platter = C9ObjectIvar(view, "_platterView");
+    if (![platter respondsToSelector:@selector(backgroundView)]) return;
+    UIView *background = platter.backgroundView;
+    if (!background) return;
+    BOOL plain = C9IsPlainConversation(view);
+    BOOL cleared = [objc_getAssociatedObject(background, kPlatterClearedKey) boolValue];
+    if (plain) {
+        if (!background.hidden) {
+            background.hidden = YES;
+            objc_setAssociatedObject(background, kPlatterClearedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } else if (cleared) {
+        background.hidden = NO;
+        objc_setAssociatedObject(background, kPlatterClearedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+// Moves plain text from above the orb to the top of the screen. While a card
+// is shown (iOS puts those at the top) the text stays where iOS has it.
+static void C9PlaceConversation(UIView *conversation) {
+    if (![conversation isKindOfClass:[UIView class]] || !conversation.superview) return;
+    SiriSharedUICompactConversationView *view = (SiriSharedUICompactConversationView *)conversation;
     UIWindow *window = view.window;
-    if (!window) return NO;
-    return !C9IsSpringBoard() || C9IsSiriWindow(window);
+    CGFloat height = view.bounds.size.height;
+    if (!window || height < 1.0) return;
+    CGFloat shift = 0.0;
+    if (textAtTop && C9IsPlainConversation(view) && !C9ShowsResultCard(view)) {
+        // The position without our own transform.
+        CGPoint origin = CGPointMake(0.0, view.center.y - height * view.layer.anchorPoint.y);
+        CGFloat top = [view.superview convertPoint:origin toView:nil].y;
+        shift = MIN(0.0, MAX(window.safeAreaInsets.top, 20.0) + 24.0 - top);
+    }
+    CGAffineTransform transform = CGAffineTransformMakeTranslation(0.0, round(shift));
+    if (CGAffineTransformEqualToTransform(view.transform, transform)) return;
+    [UIView performWithoutAnimation:^{ view.transform = transform; }];
 }
 
-static NSInteger C9CountLabels(UIView *view, NSInteger depth, NSInteger limit) {
-    if (!view || depth > 7) return 0;
-    NSInteger count = ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length) ? 1 : 0;
-    for (UIView *subview in view.subviews) {
-        if (count >= limit) break;
-        count += C9CountLabels(subview, depth + 1, limit - count);
-    }
-    return count;
-}
+static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
+    C9UpdatePlatter(view);
+    C9PlaceConversation(view);
+    if (!view.window || !C9HasSiriText(view)) return;
 
-static BOOL C9LooksLikeBubble(UIView *view) {
-    if (view.layer.cornerRadius >= 12.0) return YES;
-    NSString *name = NSStringFromClass([view class]);
-    return [name containsString:@"Platter"] || [name containsString:@"Bubble"] || [name containsString:@"Pill"] ||
-           [name containsString:@"Material"] || [view isKindOfClass:[UIVisualEffectView class]];
-}
+    static CFAbsoluteTime lastPost;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (view.transform.ty < 0.0 && now - lastPost > 0.3) {
+        lastPost = now;
+        notify_post(C9_NOTIFY_SIRI_TEXT); // the greeting makes room
+    }
 
-static UIView *C9BubbleForLabel(UILabel *label) {
-    UIView *view = label.superview;
-    for (NSInteger level = 0; view && level < 5; level++, view = view.superview) {
-        if ([view isKindOfClass:[UIWindow class]]) return nil;
-        if (C9LooksLikeBubble(view)) {
-            // Take the outermost rounded view that still holds only this label.
-            UIView *outer = view;
-            while (outer.superview && ![outer.superview isKindOfClass:[UIWindow class]] &&
-                   C9LooksLikeBubble(outer.superview) && C9CountLabels(outer.superview, 0, 2) == 1) {
-                outer = outer.superview;
-            }
-            return C9CountLabels(outer, 0, 2) == 1 ? outer : nil;
-        }
-    }
-    return nil;
-}
-
-static void C9ClearBubble(UIView *view, NSInteger depth) {
-    if (!view || depth > 6) return;
-    view.backgroundColor = [UIColor clearColor];
-    view.layer.backgroundColor = [UIColor clearColor].CGColor;
-    view.layer.shadowOpacity = 0.0;
-    view.layer.borderWidth = 0.0;
-    for (UIView *subview in view.subviews) {
-        if ([subview isKindOfClass:[UILabel class]]) continue;
-        NSString *name = NSStringFromClass([subview class]);
-        BOOL material = [subview isKindOfClass:[UIVisualEffectView class]] || [name containsString:@"Material"] ||
-                        [name containsString:@"Backdrop"] || [name containsString:@"Background"];
-        // Only plain fills are hidden, never anything that holds the text.
-        if (material && C9CountLabels(subview, 0, 1) == 0) {
-            subview.alpha = 0.0;
-            continue;
-        }
-        C9ClearBubble(subview, depth + 1);
-    }
-}
-
-static void C9StyleSiriLabel(UILabel *label) {
-    UIFont *font = [UIFont systemFontOfSize:kSiriTextSize weight:UIFontWeightLight];
-    NSAttributedString *current = label.attributedText;
-    if (current.length) {
-        NSDictionary *attributes = [current attributesAtIndex:0 effectiveRange:NULL];
-        UIFont *now = attributes[NSFontAttributeName];
-        UIColor *color = attributes[NSForegroundColorAttributeName];
-        BOOL done = [now.fontName isEqualToString:font.fontName] && fabs(now.pointSize - kSiriTextSize) < 0.5 &&
-                    (!color || [color isEqual:[UIColor whiteColor]]);
-        if (!done) {
-            NSMutableAttributedString *text = [current mutableCopy];
-            NSRange all = NSMakeRange(0, text.length);
-            [text removeAttribute:NSForegroundColorAttributeName range:all];
-            [text addAttribute:NSFontAttributeName value:font range:all];
-            [text addAttribute:NSForegroundColorAttributeName value:[UIColor whiteColor] range:all];
-            label.attributedText = text;
-        }
-    }
-    if (label.numberOfLines != 0) label.numberOfLines = 0;
-    if (label.textAlignment != NSTextAlignmentLeft) label.textAlignment = NSTextAlignmentLeft;
-    if (label.lineBreakMode != NSLineBreakByWordWrapping) label.lineBreakMode = NSLineBreakByWordWrapping;
-}
-
-// Stacks the bubbles of a window at the top, in the order they appear.
-static void C9StackSiriText(UIWindow *window) {
-    if (!textAtTop || !window) return;
-    CGFloat screenHeight = UIScreen.mainScreen.bounds.size.height;
-    if (window.bounds.size.height < screenHeight * 0.9) return;
-    NSHashTable<UIView *> *bubbles = objc_getAssociatedObject(window, kBubbleKey);
-    NSMutableArray<UIView *> *live = [NSMutableArray array];
-    for (UIView *bubble in bubbles) {
-        if (bubble.window != window || bubble.hidden) continue;
-        bubble.transform = CGAffineTransformIdentity;
-        [live addObject:bubble];
-    }
-    [live sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
-        CGFloat ya = [a.superview convertRect:a.frame toView:nil].origin.y;
-        CGFloat yb = [b.superview convertRect:b.frame toView:nil].origin.y;
-        return ya < yb ? NSOrderedAscending : (ya > yb ? NSOrderedDescending : NSOrderedSame);
-    }];
-    CGFloat top = window.safeAreaInsets.top + 60.0;
-    for (UIView *bubble in live) {
-        CGRect frame = [bubble.superview convertRect:bubble.frame toView:nil];
-        bubble.transform = CGAffineTransformMakeTranslation(0.0, top - frame.origin.y);
-        top += frame.size.height + 14.0;
-    }
-}
-
-static void C9SiriLabelLaidOut(UILabel *label) {
-    if (!label.text.length || !C9InSiriUI(label)) return;
-    if (objc_getAssociatedObject(label, &kBackdropKey)) return; // our own greeting
-    UIView *bubble = C9BubbleForLabel(label);
-    if (!bubble) return;
-    C9StyleSiriLabel(label);
-    C9ClearBubble(bubble, 0);
-    UIWindow *window = label.window;
-    NSHashTable *bubbles = objc_getAssociatedObject(window, kBubbleKey);
-    if (!bubbles) {
-        bubbles = [NSHashTable weakObjectsHashTable];
-        objc_setAssociatedObject(window, kBubbleKey, bubbles, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [bubbles addObject:bubble];
-    // After the layout pass, so the bubble has its final size.
-    dispatch_async(dispatch_get_main_queue(), ^{ C9StackSiriText(window); });
+    static BOOL snapshotPending;
+    if (!logEnabled || snapshotPending) return;
+    snapshotPending = YES;
+    __weak UIView *weakView = view;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        snapshotPending = NO;
+        UIWindow *window = weakView.window;
+        if (!window) return;
+        NSMutableString *layout = [NSMutableString stringWithFormat:@"layout, safe top %.0f:\n", window.safeAreaInsets.top];
+        C9DescribeSiriView(window, 0, layout);
+        C9WriteSiriPart(layout);
+    });
 }
 
 %group C9SiriText
-%hook UILabel
+
+%hook SiriSharedUICompactServerUtteranceView
+- (id)_fontForUtteranceLabel {
+    return C9InAmbient(self) ? %orig : C9SiriTextFont();
+}
 - (void)layoutSubviews {
     %orig;
-    C9SiriLabelLaidOut(self);
+    if (C9InAmbient(self)) return;
+    NSArray *labels = C9ObjectIvar(self, "_serverLabels");
+    if (![labels isKindOfClass:[NSArray class]]) return;
+    UIColor *white = [UIColor whiteColor];
+    for (UILabel *label in labels) {
+        if ([label isKindOfClass:[UILabel class]] && ![label.textColor isEqual:white]) label.textColor = white;
+    }
 }
 %end
+
+%hook SiriSharedUICompactUserUtteranceView
+- (id)_fontForStreamingTextView {
+    return C9InAmbient(self) ? %orig : C9SiriTextFont();
+}
+- (id)_createStreamingTextViewForEmojisOnly:(BOOL)emojisOnly {
+    SUICStreamingTextView *view = %orig;
+    if (C9InAmbient(self)) return view;
+    if ([view respondsToSelector:@selector(setFont:)]) [view setFont:C9SiriTextFont()];
+    // The emoji copy lies over the text and must keep its own colors.
+    if (emojisOnly) return view;
+    UIColor *white = [UIColor whiteColor];
+    if ([view respondsToSelector:@selector(setTextColor:)]) [view setTextColor:white];
+    if ([view respondsToSelector:@selector(setEndTextColor:)]) [view setEndTextColor:white];
+    // Words fade in from a dimmer white while you speak.
+    if ([view respondsToSelector:@selector(setStartTextColor:)]) [view setStartTextColor:[UIColor colorWithWhite:1.0 alpha:0.6]];
+    return view;
+}
+- (void)layoutSubviews {
+    %orig;
+    if (C9InAmbient(self)) return;
+    // Removes the blur but keeps the view, which may hold the text.
+    UIVisualEffectView *background = C9ObjectIvar(self, "_backgroundView");
+    if ([background isKindOfClass:[UIVisualEffectView class]] && background.effect) background.effect = nil;
+}
 %end
+
+%hook SiriSharedUICompactConversationView
+- (BOOL)_useShadowForPlatter {
+    return C9IsPlainConversation(self) ? NO : %orig;
+}
+- (void)layoutSubviews {
+    %orig;
+    C9ConversationLaidOut(self);
+}
+- (void)setCenter:(CGPoint)center {
+    %orig;
+    C9PlaceConversation(self);
+}
+%end
+
+%hook SiriSharedUICompactView
+- (void)didMoveToWindow {
+    %orig;
+    // iOS 9 Siri was always dark, and white text needs dark cards.
+    if (self.window && self.overrideUserInterfaceStyle != UIUserInterfaceStyleDark) self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+}
+- (void)layoutSubviews {
+    %orig;
+    if ([self respondsToSelector:@selector(conversationView)]) C9PlaceConversation([self conversationView]);
+}
+// iOS 9 always wrote down what you said.
+- (BOOL)alwaysShowRecognizedSpeech {
+    return YES;
+}
+- (BOOL)conversationViewShouldAlwaysShowSpeechFeedback:(id)view {
+    return YES;
+}
+%end
+
+%end
+
+static void C9StartSiriText(void) {
+    // Usually linked by SiriViewService already.
+    dlopen("/System/Library/PrivateFrameworks/SiriSharedUI.framework/SiriSharedUI", RTLD_LAZY);
+    NSDictionary<NSString *, NSArray<NSString *> *> *expected = @{
+        @"SiriSharedUICompactView": @[@"conversationView", @"snippetView", @"alwaysShowRecognizedSpeech", @"conversationViewShouldAlwaysShowSpeechFeedback:"],
+        @"SiriSharedUICompactConversationView": @[@"layoutSubviews", @"_useShadowForPlatter", @"conversationSnippetViews", @"serverUtterances"],
+        @"SiriSharedUICompactServerUtteranceView": @[@"_fontForUtteranceLabel"],
+        @"SiriSharedUICompactUserUtteranceView": @[@"_fontForStreamingTextView", @"_createStreamingTextViewForEmojisOnly:"],
+    };
+    BOOL complete = YES;
+    for (NSString *name in expected) {
+        Class cls = NSClassFromString(name);
+        if (!cls) complete = NO;
+        NSMutableArray *missing = [NSMutableArray array];
+        for (NSString *selector in expected[name]) {
+            if (!class_getInstanceMethod(cls, NSSelectorFromString(selector))) [missing addObject:selector];
+        }
+        C9SiriLog(@"%@: %@", name, !cls ? @"class not found" : (missing.count ? [@"missing " stringByAppendingString:[missing componentsJoinedByString:@", "]] : @"ok"));
+    }
+    if (complete) %init(C9SiriText);
+    C9SiriLog(@"iOS 9 text %@", complete ? @"on" : @"off");
+}
+
+#pragma mark - Hooks
 
 %group C9SiriOrb
 %hook UIView
@@ -507,6 +705,8 @@ static void C9SiriLabelLaidOut(UILabel *label) {
     if (!hidden && wasHidden && C9IsSiriWindow(self)) {
         C9FindLevelMethods();
         C9LayoutSiriBackdrop(self, YES);
+        C9SiriLog(@"Siri opened in %@", NSStringFromClass([self class]));
+        C9WriteSiriLog();
     }
 }
 - (void)layoutSubviews {
@@ -517,17 +717,56 @@ static void C9SiriLabelLaidOut(UILabel *label) {
 
 %end
 
+#pragma mark - Start
+
+// A respring leaves SiriViewService running with the old tweak and the old
+// settings. It is ended once when SpringBoard starts; iOS starts it again.
+static void C9EndSiriProcess(void) {
+    int query[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(query, 4, NULL, &size, NULL, 0) != 0 || size == 0) {
+        C9SiriLog(@"process list not readable");
+        return;
+    }
+    size += 16 * sizeof(struct kinfo_proc); // room for processes started meanwhile
+    struct kinfo_proc *list = (struct kinfo_proc *)malloc(size);
+    if (!list) return;
+    if (sysctl(query, 4, list, &size, NULL, 0) == 0) {
+        for (size_t i = 0; i < size / sizeof(struct kinfo_proc); i++) {
+            if (strcmp(list[i].kp_proc.p_comm, "SiriViewService") != 0) continue;
+            int result = kill(list[i].kp_proc.p_pid, SIGKILL);
+            C9SiriLog(@"old Siri process %@", result == 0 ? @"ended" : @"could not be ended");
+        }
+    }
+    free(list);
+}
+
 %ctor {
+    logEnabled = C9SettingBool(@"siriLog", YES);
+    if (C9IsSpringBoard()) C9EndSiriProcess();
+    else if (C9IsInCallService()) return; // the all-in-one package loads there too
     if (!C9TweakEnabled() || !C9SettingBool(@"siriEnabled", YES)) return;
+
     if (C9SettingBool(@"siriHideOrb", YES)) %init(C9SiriOrb);
     textAtTop = C9SettingBool(@"siriTextAtTop", YES);
-    if (C9SettingBool(@"siriClassicText", YES)) %init(C9SiriText);
+    if (!C9IsSpringBoard()) {
+        C9SiriLog(@"loaded in %@", [NSBundle mainBundle].bundleIdentifier);
+        if (C9SettingBool(@"siriClassicText", YES)) C9StartSiriText();
+        else C9SiriLog(@"iOS 9 text is turned off in the settings");
+    }
     // Siri frameworks may load late, so look again after a while.
     C9FindLevelMethods();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9FindLevelMethods(); });
-    if (!C9IsSpringBoard()) return;
+    if (!C9IsSpringBoard()) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9WriteSiriPart(nil); });
+        return;
+    }
+
     C9SiriReadSettings();
     %init(C9Siri);
+    int token = 0;
+    notify_register_dispatch(C9_NOTIFY_SIRI_TEXT, &token, dispatch_get_main_queue(), ^(int t) { C9HidePrompt(); });
+    notify_register_dispatch(C9_NOTIFY_SIRI_FILES, &token, dispatch_get_main_queue(), ^(int t) { C9WriteSiriLog(); });
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9SiriReadSettings();
     }];
