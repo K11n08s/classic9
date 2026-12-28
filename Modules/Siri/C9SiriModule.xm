@@ -18,11 +18,26 @@
 static NSString *promptText;
 static BOOL showPrompt;
 static BOOL showWave;
+static BOOL systemWave;
+static BOOL logEnabled;
+
+static void C9SiriLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
+// iOS 9 greeted you in its own language and broke the line itself. A text
+// typed in the settings is used as it is.
+static NSString *C9Greeting(void) {
+    NSString *custom = C9SettingString(@"siriPrompt", nil);
+    NSString *english = @"What can I help you with?";
+    if (custom.length && ![custom isEqualToString:english]) return custom;
+    if ([[NSLocale preferredLanguages].firstObject hasPrefix:@"tr"]) return @"Nasıl yardımcı\nolabilirim?";
+    return @"What can I help\nyou with?";
+}
 
 static void C9SiriReadSettings(void) {
-    promptText = C9SettingString(@"siriPrompt", @"What can I help you with?");
+    promptText = C9Greeting();
     showPrompt = C9SettingBool(@"siriShowPrompt", YES);
     showWave = C9SettingBool(@"siriShowWave", YES);
+    systemWave = C9SettingBool(@"siriSystemWave", NO);
 }
 
 #pragma mark - Speech level
@@ -62,6 +77,10 @@ static double C9ReadLevel(void) {
 // hooked only when their types are a single float or double.
 static NSMutableSet<NSString *> *hookedLevelMethods;
 
+// Apple's wave smooths the level it is given with one of these methods too.
+// Its own smoother must not be measured again.
+static __unsafe_unretained id waveSmoother;
+
 static void C9HookLevelMethod(Class cls, Method method) {
     SEL selector = method_getName(method);
     NSString *key = [NSString stringWithFormat:@"%s %s", class_getName(cls), sel_getName(selector)];
@@ -80,13 +99,13 @@ static void C9HookLevelMethod(Class cls, Method method) {
     if (ret[0] == 'f' && argFloat) {
         block = ^float(id me, float power) {
             float result = ((float (*)(id, SEL, float))original)(me, selector, power);
-            C9PublishLevel(result >= 0.0f && result <= 1.0f ? result : power);
+            if (me != waveSmoother) C9PublishLevel(result >= 0.0f && result <= 1.0f ? result : power);
             return result;
         };
     } else if (ret[0] == 'd' && argDouble) {
         block = ^double(id me, double power) {
             double result = ((double (*)(id, SEL, double))original)(me, selector, power);
-            C9PublishLevel(result >= 0.0 && result <= 1.0 ? result : power);
+            if (me != waveSmoother) C9PublishLevel(result >= 0.0 && result <= 1.0 ? result : power);
             return result;
         };
     } else if (ret[0] == 'v' && argFloat) {
@@ -256,6 +275,84 @@ static CGFloat C9Random(CGFloat low, CGFloat high) {
 
 @end
 
+#pragma mark - Apple's wave
+
+// iOS 17 still contains the view that drew the Siri wave (SUICFlamesView in
+// SiriUICore). It asks its delegate for the microphone power.
+@interface SUICFlamesView : UIView
+- (instancetype)initWithFrame:(CGRect)frame screen:(UIScreen *)screen fidelity:(long long)fidelity;
+- (void)setFlamesDelegate:(id)delegate;
+- (void)setMode:(long long)mode;
+- (void)setState:(long long)state;
+- (void)setShowAura:(BOOL)showAura;
+- (BOOL)inDictationMode;
+@end
+@interface SUICAudioLevelSmoother : NSObject
+- (float)minimumPower;
+- (float)maximumPower;
+@end
+
+@interface C9SystemWaveView : UIView
+@end
+
+@implementation C9SystemWaveView {
+    SUICFlamesView *_flames;
+    float _lowest, _highest;
+}
+
+// nil when this iOS version has no such view.
++ (instancetype)waveWithFrame:(CGRect)frame {
+    dlopen("/System/Library/PrivateFrameworks/SiriUICore.framework/SiriUICore", RTLD_LAZY);
+    Class cls = NSClassFromString(@"SUICFlamesView");
+    for (NSString *name in @[@"initWithFrame:screen:fidelity:", @"setFlamesDelegate:", @"setMode:", @"setState:"]) {
+        if (![cls instancesRespondToSelector:NSSelectorFromString(name)]) {
+            C9SiriLog(@"Apple's wave: %@ is missing", cls ? name : @"SUICFlamesView");
+            return nil;
+        }
+    }
+    C9SystemWaveView *view = [[self alloc] initWithFrame:frame];
+    return [view addFlames:cls] ? view : nil;
+}
+
+- (BOOL)addFlames:(Class)cls {
+    self.userInteractionEnabled = NO;
+    _flames = [[cls alloc] initWithFrame:self.bounds screen:[UIScreen mainScreen] fidelity:0];
+    if (!_flames) return NO;
+    _flames.backgroundColor = [UIColor clearColor];
+    [_flames setFlamesDelegate:self];
+    id drawing = C9ObjectIvar(_flames, "_flamesView") ?: _flames;
+    // The same view also draws the one-color dictation wave.
+    long long mode = 0;
+    [_flames setMode:mode];
+    if ([drawing respondsToSelector:@selector(inDictationMode)] && [drawing inDictationMode]) [_flames setMode:++mode];
+    if ([_flames respondsToSelector:@selector(setShowAura:)]) [_flames setShowAura:NO];
+    [_flames setState:1]; // listening: the height follows the level
+    // Answer in the range the view expects.
+    _lowest = -60.0f;
+    _highest = 0.0f;
+    SUICAudioLevelSmoother *smoother = C9ObjectIvar(drawing, "_levelSmoother");
+    waveSmoother = smoother;
+    if ([smoother respondsToSelector:@selector(minimumPower)] && smoother.maximumPower > smoother.minimumPower) {
+        _lowest = smoother.minimumPower;
+        _highest = smoother.maximumPower;
+    }
+    [self addSubview:_flames];
+    C9SiriLog(@"Apple's wave: %@, mode %lld, power %.0f to %.0f", NSStringFromClass([drawing class]), mode, _lowest, _highest);
+    return YES;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (!CGRectEqualToRect(_flames.frame, self.bounds)) _flames.frame = self.bounds;
+}
+
+- (float)audioLevelForFlamesView:(id)view {
+    double level = MAX(0.0, C9ReadLevel());
+    return _lowest + (_highest - _lowest) * (float)level;
+}
+
+@end
+
 #pragma mark - Backdrop
 
 static const void *kBackdropKey = &kBackdropKey;
@@ -291,7 +388,9 @@ static UIView *C9SiriBackdrop(UIWindow *window) {
     prompt.textAlignment = NSTextAlignmentCenter;
     [backdrop addSubview:prompt];
 
-    C9SiriWaveView *wave = [[C9SiriWaveView alloc] init];
+    UIView *wave = nil;
+    if (systemWave && showWave) wave = [C9SystemWaveView waveWithFrame:CGRectMake(0, 0, window.bounds.size.width, 70.0)];
+    if (!wave) wave = [[C9SiriWaveView alloc] init];
     wave.tag = 2;
     [backdrop addSubview:wave];
 
@@ -368,10 +467,8 @@ static NSString *const kSiriPartName = @"classic9-siri-part.txt";
 #define C9_NOTIFY_SIRI_FILES "com.classic9/siriFiles"
 #define C9_NOTIFY_SIRI_TEXT  "com.classic9/siriText"
 
-static BOOL logEnabled;
 static NSMutableArray<NSString *> *logLines;
 
-static void C9SiriLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void C9SiriLog(NSString *format, ...) {
     if (!logEnabled) return;
     va_list args;
@@ -492,6 +589,63 @@ static BOOL C9InAmbient(id view) {
     return [view respondsToSelector:@selector(isInAmbient)] && [view isInAmbient];
 }
 
+// Read from the iOS 9.3.5 Siri interface: what you said stands on the right in
+// quote marks that hang outside the text, the answer on the left. The quote
+// marks are added as labels, so the recognized text itself never changes.
+static const void *kQuotesKey = &kQuotesKey;
+
+static UILabel *C9QuoteLabel(NSString *text) {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.font = C9SiriTextFont();
+    label.textColor = [UIColor whiteColor];
+    label.isAccessibilityElement = NO;
+    [label sizeToFit];
+    return label;
+}
+
+static void C9LayoutUserText(UIView *utterance) {
+    UIView *stream = C9ObjectIvar(utterance, "_streamingTextView");
+    UIView *emojis = C9ObjectIvar(utterance, "_emojiMaskStreamingTextView");
+    NSLayoutManager *manager = C9ObjectIvar(stream, "_layoutManager");
+    NSTextContainer *container = C9ObjectIvar(stream, "_textContainer");
+    NSArray<UILabel *> *quotes = objc_getAssociatedObject(utterance, kQuotesKey);
+    NSUInteger glyphs = 0;
+    if ([manager isKindOfClass:[NSLayoutManager class]] && [container isKindOfClass:[NSTextContainer class]] &&
+        [manager.textContainers containsObject:container]) glyphs = manager.numberOfGlyphs;
+    BOOL usable = glyphs > 0 && !C9InAmbient(utterance) && [stream isDescendantOfView:utterance];
+    CGRect used = usable ? [manager usedRectForTextContainer:container] : CGRectZero;
+    if (used.size.width < 1.0 || stream.bounds.size.width < 1.0) usable = NO;
+
+    BOOL rightToLeft = utterance.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat shift = usable && !rightToLeft ? MAX(0.0, floor(stream.bounds.size.width - CGRectGetMaxX(used))) : 0.0;
+    CGAffineTransform transform = CGAffineTransformMakeTranslation(shift, 0.0);
+    [UIView performWithoutAnimation:^{
+        if (!CGAffineTransformEqualToTransform(stream.transform, transform)) stream.transform = transform;
+        if (emojis && !CGAffineTransformEqualToTransform(emojis.transform, transform)) emojis.transform = transform;
+    }];
+
+    if (!usable || rightToLeft || stream.hidden) {
+        for (UILabel *quote in quotes) quote.hidden = YES;
+        return;
+    }
+    if (!quotes) {
+        quotes = @[C9QuoteLabel(@"\u201C"), C9QuoteLabel(@"\u201D")];
+        for (UILabel *quote in quotes) [utterance addSubview:quote];
+        objc_setAssociatedObject(utterance, kQuotesKey, quotes, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGRect first = [manager lineFragmentUsedRectForGlyphAtIndex:0 effectiveRange:NULL];
+    CGRect last = [manager lineFragmentUsedRectForGlyphAtIndex:glyphs - 1 effectiveRange:NULL];
+    CGPoint open = [stream convertPoint:first.origin toView:utterance];
+    CGPoint close = [stream convertPoint:CGPointMake(CGRectGetMaxX(last), last.origin.y) toView:utterance];
+    CGSize size = quotes[0].bounds.size;
+    [UIView performWithoutAnimation:^{
+        quotes[0].hidden = quotes[1].hidden = NO;
+        quotes[0].frame = CGRectMake(open.x - size.width, open.y, size.width, size.height);
+        quotes[1].frame = CGRectMake(close.x, close.y, quotes[1].bounds.size.width, size.height);
+    }];
+}
+
 static BOOL C9HasSiriText(SiriSharedUICompactConversationView *view) {
     if ([view respondsToSelector:@selector(serverUtterances)] && view.serverUtterances.count) return YES;
     id stream = C9ObjectIvar(C9ObjectIvar(view, "_userUtteranceView"), "_streamingTextView");
@@ -592,7 +746,9 @@ static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
     if (![labels isKindOfClass:[NSArray class]]) return;
     UIColor *white = [UIColor whiteColor];
     for (UILabel *label in labels) {
-        if ([label isKindOfClass:[UILabel class]] && ![label.textColor isEqual:white]) label.textColor = white;
+        if (![label isKindOfClass:[UILabel class]]) continue;
+        if (![label.textColor isEqual:white]) label.textColor = white;
+        if (label.textAlignment == NSTextAlignmentCenter) label.textAlignment = NSTextAlignmentNatural;
     }
 }
 %end
@@ -620,6 +776,19 @@ static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
     // Removes the blur but keeps the view, which may hold the text.
     UIVisualEffectView *background = C9ObjectIvar(self, "_backgroundView");
     if ([background isKindOfClass:[UIVisualEffectView class]] && background.effect) background.effect = nil;
+    C9LayoutUserText(self);
+}
+%end
+
+%hook SUICStreamingTextView
+- (void)setWords:(id)words {
+    %orig;
+    // Words arrive while you speak, often without a new layout of the parent.
+    static Class utteranceClass;
+    if (!utteranceClass) utteranceClass = NSClassFromString(@"SiriSharedUICompactUserUtteranceView");
+    UIView *parent = self.superview;
+    while (parent && ![parent isKindOfClass:utteranceClass]) parent = parent.superview;
+    if (parent && C9ObjectIvar(parent, "_streamingTextView") == self) C9LayoutUserText(parent);
 }
 %end
 
@@ -676,6 +845,12 @@ static void C9StartSiriText(void) {
             if (!class_getInstanceMethod(cls, NSSelectorFromString(selector))) [missing addObject:selector];
         }
         C9SiriLog(@"%@: %@", name, !cls ? @"class not found" : (missing.count ? [@"missing " stringByAppendingString:[missing componentsJoinedByString:@", "]] : @"ok"));
+    }
+    // Apple's own sizes, to compare with ours.
+    for (NSString *name in @[@"siriui_userUtteranceFont", @"siriui_serverUtteranceFont"]) {
+        SEL selector = NSSelectorFromString(name);
+        UIFont *font = [UIFont respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)([UIFont class], selector) : nil;
+        C9SiriLog(@"%@: %@ %.1f", name, font.fontName ?: @"none", font.pointSize);
     }
     if (complete) %init(C9SiriText);
     C9SiriLog(@"iOS 9 text %@", complete ? @"on" : @"off");
