@@ -530,11 +530,11 @@ static void C9ApplyCallBackground(UIView *root, UIView *anchor, UIView *above) {
 
 // The iOS 9 originals are built in (C9CallImages.h). PNGs of your own in
 // /var/mobile/Library/classic9/Call/, named mute, keypad, speaker, add,
-// facetime, contacts, merge, swap and hold, replace them; only their
+// facetime, facetime-unknown, contacts, merge, swap and hold, replace them; only their
 // transparency counts. SpringBoard reads those and puts them in the settings.
 static void C9StoreIconImages(void) {
     NSMutableDictionary<NSString *, NSData *> *images = [NSMutableDictionary dictionary];
-    for (NSString *name in @[@"mute", @"keypad", @"speaker", @"add", @"facetime", @"contacts", @"merge", @"swap", @"hold"]) {
+    for (NSString *name in @[@"mute", @"keypad", @"speaker", @"add", @"facetime", @"facetime-unknown", @"contacts", @"merge", @"swap", @"hold"]) {
         NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/Call/%@.png", kCustomBackgroundFolder, name]];
         if (data.length && data.length <= 256 * 1024 && [UIImage imageWithData:data]) images[name] = data;
     }
@@ -936,25 +936,39 @@ static void C9CollectStatusTexts(UIView *view, UIView *root, NSString *name, NSI
     NSString *className = NSStringFromClass([view class]);
     if ([className containsString:@"NumberPad"] || [className containsString:@"BottomBar"] || [className containsString:@"CallControls"]) return;
     visible = visible && !view.hidden && view.alpha >= 0.05;
-    if ([view isKindOfClass:[UILabel class]]) {
+    // A label without text must not get further: searching for nil throws.
+    if ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length) {
         NSString *text = [[(UILabel *)view text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         CGFloat y = [view convertPoint:CGPointZero toView:root].y;
         text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         // Part of the name only: iOS can write it in two lines.
-        BOOL isName = name.length && [name rangeOfString:text options:NSCaseInsensitiveSearch].location != NSNotFound;
+        BOOL isName = name.length && text.length && [name rangeOfString:text options:NSCaseInsensitiveSearch].location != NSNotFound;
         if (text.length && !isName && y < root.bounds.size.height * 0.45) [visible ? seen : unseen addObject:text];
     }
     for (UIView *subview in view.subviews) C9CollectStatusTexts(subview, root, name, depth + 1, visible, seen, unseen);
 }
 
 // What stands under the name: the text iOS shows, else the time of the call.
-static NSString *C9OwnStatusText(UIView *root) {
+static NSString *C9FindStatusText(UIView *root) {
     id call = C9CurrentCall();
     if (!call) return nil;
     NSString *duration = [C9CallValue(call, @"isConnected") boolValue] ? C9CallValue(call, @"callDurationString") : nil;
     NSMutableArray<NSString *> *seen = [NSMutableArray array], *unseen = [NSMutableArray array];
     C9CollectStatusTexts(root, root, C9CallValue(call, @"displayName"), 0, YES, seen, unseen);
     return seen.firstObject ?: duration ?: unseen.firstObject ?: C9CallValue(call, @"localizedLabel");
+}
+
+// The status line is the least important part: if it cannot be found, the name
+// and the photo still have to be shown.
+static NSString *C9OwnStatusText(UIView *root) {
+    @try {
+        return C9FindStatusText(root);
+    } @catch (NSException *exception) {
+        static BOOL logged = NO;
+        if (!logged) C9CallLog(@"status line failed: %@", exception);
+        logged = YES;
+        return nil;
+    }
 }
 
 static UILabel *C9OwnLabel(UIView *root, const void *key, CGFloat size, UIFontWeight weight, CGFloat white) {
@@ -972,6 +986,15 @@ static UILabel *C9OwnLabel(UIView *root, const void *key, CGFloat size, UIFontWe
     return label;
 }
 
+// The large name of a poster, in a plain container above the call screen.
+static BOOL C9HoldsPosterText(UIView *view, NSInteger depth) {
+    NSString *name = NSStringFromClass([view class]);
+    if ([name containsString:@"IncomingCallText"] || [name containsString:@"Poster"]) return YES;
+    if (depth > 3) return NO;
+    for (UIView *subview in view.subviews) if (C9HoldsPosterText(subview, depth + 1)) return YES;
+    return NO;
+}
+
 static void C9SetPosterMasks(UIView *root, BOOL on) {
     if (!on) {
         for (UIView *view in posterMasks) view.layer.mask = nil;
@@ -985,7 +1008,7 @@ static void C9SetPosterMasks(UIView *root, BOOL on) {
         if (view == backdrop) above = YES;
         if (!above || view.layer.mask || objc_getAssociatedObject(view, &kOwnButtonKey) || [view isKindOfClass:[UIControl class]]) continue;
         NSString *name = NSStringFromClass([view class]);
-        if (![name containsString:@"Poster"] && ![name containsString:@"Hosting"] && ![name containsString:@"CallParticipant"] && ![view isKindOfClass:[UILabel class]]) continue;
+        if (!C9HoldsPosterText(view, 0) && ![name containsString:@"Hosting"] && ![name containsString:@"CallParticipant"] && ![view isKindOfClass:[UILabel class]]) continue;
         if (!posterMasks) posterMasks = [NSHashTable weakObjectsHashTable];
         [posterMasks addObject:view];
         view.layer.mask = [CALayer layer];
@@ -1120,6 +1143,8 @@ static NSString *C9IconNameForRole(C9CallRole role) {
 
 // The system icon is masked away. Its alpha is no use: iOS sets that again
 // whenever the button is pressed or changes, and then both icons showed.
+static UIImageView *C9PictureView(UIView *view, NSInteger depth);
+
 static void C9MaskGlyphs(UIView *view, NSInteger depth, BOOL masked) {
     if (!view || depth > 6 || objc_getAssociatedObject(view, &kOwnButtonKey)) return;
     if ([view isKindOfClass:[UIImageView class]]) {
@@ -1136,8 +1161,12 @@ static void C9MaskGlyphs(UIView *view, NSInteger depth, BOOL masked) {
 }
 
 static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
-    UIImageView *glyph = C9SymbolImageView(button, 0);
+    // A button that is off has its icon as a plain picture, not as a symbol.
+    UIImageView *glyph = C9SymbolImageView(button, 0) ?: C9PictureView(button, 0);
     NSString *name = C9IconNameForRole(role);
+    // iOS 9 had an icon of its own for "not known whether FaceTime works".
+    BOOL unknown = role == C9CallRoleFaceTime && [C9FirstSymbol(button, 0) containsString:@"questionmark"];
+    if (unknown) name = @"facetime-unknown";
     UIImageView *overlay = objc_getAssociatedObject(button, kIconOverlayKey);
     if (!glyph || !name || !classicIcons) {
         [overlay removeFromSuperview];
@@ -1145,10 +1174,11 @@ static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
         return;
     }
     CGFloat size = round(button.bounds.size.width);
-    if (!overlay || overlay.tag != (NSInteger)size * 100 + role) {
+    NSInteger tag = (NSInteger)size * 100 + role + (unknown ? 50 : 0);
+    if (!overlay || overlay.tag != tag) {
         [overlay removeFromSuperview];
         overlay = [[UIImageView alloc] initWithImage:C9IconImage(name, size)];
-        overlay.tag = (NSInteger)size * 100 + role;
+        overlay.tag = tag;
         overlay.userInteractionEnabled = NO;
         objc_setAssociatedObject(overlay, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(button, kIconOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1158,6 +1188,7 @@ static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     // Centered on the circle, which is the top part of a button with a caption.
     overlay.center = CGPointMake(button.bounds.size.width / 2.0, button.bounds.size.width / 2.0);
     overlay.tintColor = button.isSelected ? [UIColor blackColor] : [UIColor whiteColor];
+    overlay.alpha = button.isEnabled ? 1.0 : 0.35;
     C9MaskGlyphs(button, 0, YES);
 }
 
@@ -1479,7 +1510,8 @@ static UIView *C9StyleNow(UIView *root) {
     @try {
         return C9StyleCallScreen(root);
     } @catch (NSException *exception) {
-        C9CallLog(@"styling failed: %@", exception);
+        static NSUInteger logged = 0;
+        if (logged++ < 5) C9CallLog(@"styling failed: %@", exception);
     }
     return nil;
 }
@@ -1651,6 +1683,11 @@ static BOOL C9IsCallPart(Class viewClass) {
 %hook UIControl
 - (void)setSelected:(BOOL)selected {
     BOOL changed = self.isSelected != selected;
+    %orig;
+    if (changed && [savedViews objectForKey:self]) C9RestyleSoon();
+}
+- (void)setEnabled:(BOOL)enabled {
+    BOOL changed = self.isEnabled != enabled;
     %orig;
     if (changed && [savedViews objectForKey:self]) C9RestyleSoon();
 }
