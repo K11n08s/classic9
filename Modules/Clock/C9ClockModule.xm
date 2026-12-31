@@ -9,20 +9,28 @@
 #import "C9Core.h"
 #import <objc/runtime.h>
 
-@interface CSProminentTimeView : UIView
+@interface CSProminentTextElementView : UIView
+@property (nonatomic, retain) UIFont *primaryFont;
 @end
-@interface CSProminentSubtitleDateView : UIView
+@interface CSProminentTimeView : CSProminentTextElementView
+@property (nonatomic) BOOL usesLightTimeFontVariant;
+@property (nonatomic) BOOL usesLandscapeTimeFontVariant;
++ (UIFont *)_prominentFontFromBaseFont:(UIFont *)font usingLightVariant:(BOOL)light usingLandscapeVariant:(BOOL)landscape;
+@end
+@interface CSProminentSubtitleDateView : CSProminentTextElementView
 @end
 @interface CSProminentDisplayView : UIView
 @end
 
 static BOOL clockOn;
+static BOOL thinFont;
 static CGFloat dateOffset;
 static BOOL applying = NO; // our own moves pass through the hooks untouched
 static NSHashTable<UIView *> *displays;
 
 static void C9ClockReadSettings(void) {
     clockOn = C9TweakEnabled() && C9SettingBool(@"clockEnabled", YES);
+    thinFont = C9TweakEnabled() && C9SettingBool(@"clockThinFont", YES);
     dateOffset = C9SettingDouble(@"clockDateOffset", -6.0);
 }
 
@@ -37,6 +45,43 @@ static void C9RememberSystemY(UIView *view, CGFloat y) {
 static CGFloat C9SystemY(UIView *view) {
     NSNumber *y = objc_getAssociatedObject(view, kSystemYKey);
     return y ? y.doubleValue : view.frame.origin.y;
+}
+
+#pragma mark - Font
+
+// iOS 9 wrote the time in the Thin and the date in the Regular weight of San
+// Francisco. iOS 17's system font is the same family with the same weights. The
+// size stays the one the system chose, and the chosen font is remembered.
+static const void *kSystemFontKey = &kSystemFontKey;
+
+static UIFont *C9ClassicFont(UIView *view, UIFont *font) {
+    if (!thinFont || !font) return font;
+    Class timeClass = NSClassFromString(@"CSProminentTimeView");
+    if (timeClass && [view isKindOfClass:timeClass]) {
+        UIFont *thin = [UIFont systemFontOfSize:font.pointSize weight:UIFontWeightThin];
+        // Lets the system add its digit and colon features, as for its own fonts.
+        CSProminentTimeView *time = (CSProminentTimeView *)view;
+        if ([timeClass respondsToSelector:@selector(_prominentFontFromBaseFont:usingLightVariant:usingLandscapeVariant:)] &&
+            [time respondsToSelector:@selector(usesLandscapeTimeFontVariant)]) {
+            UIFont *prominent = [timeClass _prominentFontFromBaseFont:thin usingLightVariant:NO
+                                                usingLandscapeVariant:time.usesLandscapeTimeFontVariant];
+            if (prominent && fabs(prominent.pointSize - font.pointSize) < 1.0) return prominent;
+        }
+        return thin;
+    }
+    Class dateClass = NSClassFromString(@"CSProminentSubtitleDateView");
+    if (dateClass && [view isKindOfClass:dateClass]) return [UIFont systemFontOfSize:font.pointSize weight:UIFontWeightRegular];
+    return font;
+}
+
+// A font given to the initializer does not pass through setPrimaryFont:.
+static void C9ApplyClockFont(UIView *view, BOOL again) {
+    if (![view respondsToSelector:@selector(setPrimaryFont:)]) return;
+    CSProminentTextElementView *element = (CSProminentTextElementView *)view;
+    UIFont *font = objc_getAssociatedObject(view, kSystemFontKey);
+    if (font && !again) return;
+    font = font ?: element.primaryFont;
+    if (font) element.primaryFont = font; // through the hook below
 }
 
 #pragma mark - Layout
@@ -102,6 +147,13 @@ static void C9ApplyClockLayout(UIView *display) {
 
 %group C9Clock
 
+%hook CSProminentTextElementView
+- (void)setPrimaryFont:(UIFont *)font {
+    if (font) objc_setAssociatedObject(self, kSystemFontKey, font, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    %orig(C9ClassicFont(self, font));
+}
+%end
+
 %hook CSProminentTimeView
 - (void)setFrame:(CGRect)frame {
     frame.origin.y = C9WantedY(self, frame.origin.y);
@@ -130,6 +182,9 @@ static void C9ApplyClockLayout(UIView *display) {
 - (void)layoutSubviews {
     %orig;
     [displays addObject:self];
+    UIView *time = C9FindTime(self);
+    C9ApplyClockFont(time, NO);
+    C9ApplyClockFont(C9Sibling(time, @"CSProminentSubtitleDateView"), NO);
     if (clockOn) C9ApplyClockLayout(self);
 }
 %end
@@ -143,6 +198,12 @@ static void C9ApplyClockLayout(UIView *display) {
     %init(C9Clock);
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9ClockReadSettings();
-        for (UIView *display in displays.allObjects) C9ApplyClockLayout(display);
+        for (UIView *display in displays.allObjects) {
+            UIView *time = C9FindTime(display);
+            C9ApplyClockFont(time, YES);
+            C9ApplyClockFont(C9Sibling(time, @"CSProminentSubtitleDateView"), YES);
+            [display setNeedsLayout];
+            C9ApplyClockLayout(display);
+        }
     }];
 }

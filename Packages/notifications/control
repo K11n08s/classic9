@@ -1,6 +1,6 @@
 Package: com.classic9.notifications
 Name: classic9: Notifications
-Version: 2.8.17
+Version: 2.8.19
 Architecture: iphoneos-arm64
 Description: Lock screen notifications listed from the top, right under the clock, as on iOS 9. Part of classic9 for iOS 15-17.
 Maintainer: classic9

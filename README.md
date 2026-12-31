@@ -25,11 +25,12 @@ SlideToUnlock17x packages.
 ## Modules
 
 - **Slide to Unlock** – iOS 9 label with glint, scaled to the screen. Swipe right anywhere on the lock screen to unlock. As on iOS 9 the label, clock, date and notifications follow your finger, slide off the screen when you let go, and spring back if you did not go far enough. The passcode keypad comes in from the left with them. The text is in the device language unless you set your own.
-- **Clock** – the time on top with the date underneath, as on iOS 9.
+- **Clock** – the time on top with the date underneath, as on iOS 9, in the thin iOS 9
+  weights (can be turned off to keep your own lock screen font).
 - **Notifications** – listed from the top right under the clock, always as a list
   instead of a stack or a count. While the iOS 9 music player is showing, the list
   starts under its controls.
-- **Passcode** – thin ring keys that fill while touched, like the iOS 9 keypad.
+- **Passcode** – thin digits in thin rings that fill while touched, like the iOS 9 keypad.
 - **Music Player** – iOS 9 style lock screen player: progress, title, artist,
   transport buttons, volume and large artwork. Hides the clock while music is
   loaded, and the artwork while notifications are listed. 3x PNGs named `play`,

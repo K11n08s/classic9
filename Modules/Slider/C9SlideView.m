@@ -19,6 +19,7 @@ static NSString *const kGlintAnimationKey = @"c9Glint";
 @property (nonatomic, strong) CAGradientLayer *glintMask;
 @property (nonatomic, assign) BOOL chevronVisible;
 @property (nonatomic, assign) CGFloat baseFontSize;
+@property (nonatomic, assign) CGFloat usedFontSize;
 @end
 
 @implementation C9SlideView
@@ -69,7 +70,7 @@ static NSString *const kGlintAnimationKey = @"c9Glint";
 
 - (UIImage *)chevronImageForFontSize:(CGFloat)size {
     UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:size * kChevronHeightRatio weight:UIImageSymbolWeightRegular];
+        [UIImageSymbolConfiguration configurationWithPointSize:size * kChevronHeightRatio weight:UIImageSymbolWeightLight];
     UIImage *image = [UIImage systemImageNamed:@"chevron.right" withConfiguration:config];
     return [image imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
 }
@@ -93,8 +94,9 @@ static NSString *const kGlintAnimationKey = @"c9Glint";
 }
 
 - (void)useFontSize:(CGFloat)size {
-    if (self.baseLabel.font.pointSize == size && self.baseChevron.image) return;
-    UIFont *font = [UIFont systemFontOfSize:size weight:UIFontWeightRegular];
+    if (self.usedFontSize == size && self.baseChevron.image) return;
+    self.usedFontSize = size;
+    UIFont *font = [UIFont systemFontOfSize:size weight:UIFontWeightLight]; // as on iOS 9
     UIImage *chevron = [self chevronImageForFontSize:size];
     self.baseLabel.font = font;
     self.glintLabel.font = font;
