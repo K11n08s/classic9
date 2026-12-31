@@ -8,7 +8,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Styles the in-call screen like iOS 9. Needs a respring.</string>
+			<string>Styles the in-call screen like iOS 9. Contacts with a poster get the same screen, with their photo in a circle.</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>

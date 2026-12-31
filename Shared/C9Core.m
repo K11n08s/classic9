@@ -10,6 +10,21 @@ NSString *const C9NotificationVisibilityDidChangeNotification = @"C9Notification
 #pragma mark - Settings
 
 static NSDictionary *settingsCache;
+static NSString *settingsSource = @"preferences";
+
+// InCallService is not allowed to read the preferences of the tweak: it got
+// none at all. SpringBoard writes a copy where the call screen can read it.
+static NSString *const kSharedSettingsFile = @"classic9-call-settings.plist";
+#define C9_NOTIFY_SHARED_SETTINGS "com.classic9/callSettings"
+
+static NSString *C9CallTemporaryFolder(void) {
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    if (![proxyClass respondsToSelector:factory]) return nil;
+    id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.InCallService");
+    NSURL *container = [proxy respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [proxy valueForKey:@"dataContainerURL"] : nil;
+    return container.path ? [container.path stringByAppendingPathComponent:@"tmp"] : nil;
+}
 
 static NSDictionary *C9Settings(void) {
     if (!settingsCache) {
@@ -19,6 +34,15 @@ static NSDictionary *C9Settings(void) {
         NSDictionary *values = keys.count
             ? CFBridgingRelease(CFPreferencesCopyMultiple((__bridge CFArrayRef)keys, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost))
             : nil;
+        if (!values.count && C9IsInCallService()) {
+            settingsSource = @"nowhere, defaults used";
+            for (NSString *folder in @[NSTemporaryDirectory(), @"/var/mobile/tmp", @"/var/mobile/Library/classic9"]) {
+                values = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:kSharedSettingsFile]];
+                if (!values) continue;
+                settingsSource = folder;
+                break;
+            }
+        }
         settingsCache = values ?: @{};
     }
     return settingsCache;
@@ -50,6 +74,26 @@ void C9ReloadSettings(void) {
     settingsCache = nil;
     C9Settings();
     [[NSNotificationCenter defaultCenter] postNotificationName:C9SettingsDidChangeNotification object:nil];
+}
+
+NSString *C9SettingsSource(void) {
+    C9Settings();
+    return settingsSource;
+}
+
+// Runs in SpringBoard, at its start and after every change.
+static void C9ShareSettings(void) {
+    static NSDictionary *shared;
+    NSDictionary *settings = C9Settings();
+    if (!settings.count || [settings isEqualToDictionary:shared]) return;
+    shared = settings;
+    NSString *own = @"/var/mobile/Library/classic9";
+    [[NSFileManager defaultManager] createDirectoryAtPath:own withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableArray<NSString *> *folders = [NSMutableArray arrayWithObjects:own, @"/var/mobile/tmp", nil];
+    NSString *temporary = C9CallTemporaryFolder();
+    if (temporary) [folders addObject:temporary];
+    for (NSString *folder in folders) [settings writeToFile:[folder stringByAppendingPathComponent:kSharedSettingsFile] atomically:YES];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR(C9_NOTIFY_SHARED_SETTINGS), NULL, NULL, YES);
 }
 
 BOOL C9TweakEnabled(void) {
@@ -294,13 +338,9 @@ static void C9DisplayChangedForWallpaper(CFNotificationCenterRef center, void *o
 // Documents, where the Files app shows them.
 static void C9CopyCallFiles(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        Class proxyClass = NSClassFromString(@"LSApplicationProxy");
-        SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
-        if (![proxyClass respondsToSelector:factory]) return;
-        id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.InCallService");
-        NSURL *container = [proxy respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [proxy valueForKey:@"dataContainerURL"] : nil;
         NSMutableArray<NSString *> *folders = [NSMutableArray array];
-        if (container.path) [folders addObject:[container.path stringByAppendingPathComponent:@"tmp"]];
+        NSString *temporary = C9CallTemporaryFolder();
+        if (temporary) [folders addObject:temporary];
         [folders addObject:@"/var/mobile/tmp"];
         [folders addObject:@"/tmp"];
         for (NSString *file in @[@"classic9-call-log.txt", @"classic9-call-layout.txt"]) {
@@ -325,7 +365,10 @@ static void C9OpenContactsCallback(CFNotificationCenterRef center, void *observe
 }
 
 static void C9SettingsChangedCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    dispatch_async(dispatch_get_main_queue(), ^{ C9ReloadSettings(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        C9ReloadSettings();
+        if (C9IsSpringBoard()) C9ShareSettings();
+    });
 }
 
 static void C9RespringCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
@@ -346,7 +389,9 @@ __attribute__((constructor)) static void C9CoreInit(void) {
     CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
     CFNotificationCenterAddObserver(darwin, NULL, C9SettingsChangedCallback, CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, CFNotificationSuspensionBehaviorCoalesce);
     CFNotificationCenterAddObserver(darwin, NULL, C9ScreenDumpCallback, CFSTR(C9_NOTIFY_SCREEN_DUMP), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    if (C9IsInCallService()) CFNotificationCenterAddObserver(darwin, NULL, C9SettingsChangedCallback, CFSTR(C9_NOTIFY_SHARED_SETTINGS), NULL, CFNotificationSuspensionBehaviorCoalesce);
     if (!C9IsSpringBoard()) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ C9ShareSettings(); });
     CFNotificationCenterAddObserver(darwin, NULL, C9DisplayChangedForWallpaper, CFSTR("com.apple.iokit.hid.displayStatus"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     // Also take a snapshot shortly after SpringBoard starts.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

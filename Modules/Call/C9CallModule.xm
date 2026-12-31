@@ -303,7 +303,7 @@ static void C9SetLabelTransform(UIView *label, CGAffineTransform transform) {
     if (!label) return;
     if (!movedLabels) movedLabels = [NSHashTable weakObjectsHashTable];
     [movedLabels addObject:label];
-    label.transform = transform;
+    if (!CGAffineTransformEqualToTransform(label.transform, transform)) label.transform = transform;
 }
 
 // Center of a view without its transform, in root coordinates.
@@ -326,12 +326,11 @@ static NSHashTable<UIView *> *C9MovedViews(UIView *root) {
 
 static void C9MoveCenter(UIView *view, CGPoint target, UIView *root, UILabel *caption) {
     [C9MovedViews(root) addObject:view];
-    view.transform = CGAffineTransformIdentity;
-    C9SetLabelTransform(caption, CGAffineTransformIdentity);
+    // The center of a view does not depend on its own transform.
     CGPoint resting = C9RestingCenter(view, root);
     // Translate in the superview's space; scale between spaces is 1 here.
     CGAffineTransform move = CGAffineTransformMakeTranslation(target.x - resting.x, target.y - resting.y);
-    view.transform = move;
+    if (!CGAffineTransformEqualToTransform(view.transform, move)) view.transform = move;
     C9SetLabelTransform(caption, move);
 }
 
@@ -357,10 +356,6 @@ static BOOL C9HoldsCallContent(UIView *view, NSInteger depth) {
     return NO;
 }
 
-// SpringBoard also leaves the wallpaper where the log is exchanged, for the
-// case that this process cannot read the settings.
-static NSString *const kWallpaperFile = @"classic9-call-wallpaper.jpg";
-
 static NSData *C9CallPicture(void) {
     NSData *data = C9SettingData(@"callBackgroundImage") ?: C9SettingData(@"callWallpaperImage");
     if (data) return data;
@@ -369,10 +364,8 @@ static NSData *C9CallPicture(void) {
     static CFAbsoluteTime checked = 0;
     if (checked > 0 && CFAbsoluteTimeGetCurrent() - checked < 10.0) return fileData;
     checked = CFAbsoluteTimeGetCurrent();
-    data = [NSData dataWithContentsOfFile:[NSTemporaryDirectory() stringByAppendingPathComponent:kWallpaperFile]];
-    fileData = data;
-    if (data) return data;
-    for (NSString *name in @[@"call-background.jpg", @"call-background.jpeg", @"call-background.png", kWallpaperFile]) {
+    fileData = nil;
+    for (NSString *name in @[@"call-background.jpg", @"call-background.jpeg", @"call-background.png"]) {
         data = [NSData dataWithContentsOfFile:[kCustomBackgroundFolder stringByAppendingPathComponent:name]];
         fileData = data;
         if (data) return data;
@@ -416,7 +409,7 @@ static void C9HideBackground(UIView *view) {
 static void C9HideBackgroundsInside(UIView *view, CGSize full, NSInteger depth) {
     if (depth > 6) return;
     for (UIView *subview in view.subviews) {
-        if (subview.hidden || !C9IsFullScreen(subview, full)) continue;
+        if (subview.hidden || !C9IsFullScreen(subview, full) || objc_getAssociatedObject(subview, &kOwnButtonKey)) continue;
         NSString *name = NSStringFromClass([subview class]);
         if ([name containsString:@"Video"] || [name containsString:@"Preview"]) continue;
         if (C9IsPlainBackground(subview) || [subview.layer isKindOfClass:[CAGradientLayer class]]) C9HideBackground(subview);
@@ -448,7 +441,7 @@ static void C9UncoverBackdrop(UIView *view, CGSize full, NSInteger depth, UIView
         }
     }
     for (UIView *subview in view.subviews) {
-        if (subview == backdrop || subview.hidden || !C9IsFullScreen(subview, full)) continue;
+        if (subview == backdrop || objc_getAssociatedObject(subview, &kOwnButtonKey) || subview.hidden || !C9IsFullScreen(subview, full)) continue;
         if ([callPath containsObject:subview]) {
             C9UncoverBackdrop(subview, full, depth + 1, backdrop);
             continue;
@@ -479,7 +472,11 @@ static void C9RestoreBackgrounds(void) {
 // right under the lowest view that holds call content, so the iOS 17 gray
 // gradient or poster below it is covered, while nothing of the system is hidden
 // or changed. A picture chosen in Settings replaces the wallpaper.
-static void C9ApplyCallBackground(UIView *root, UIView *anchor) {
+//
+// `above` is nil for that. For a contact with a poster it is the lowest view
+// with buttons: the backdrop then goes right under it and covers the poster and
+// the large name iOS 17 writes on it.
+static void C9ApplyCallBackground(UIView *root, UIView *anchor, UIView *above) {
     UIView *backdrop = objc_getAssociatedObject(root, kBackgroundKey);
     if (backgroundMode == 0) {
         [backdrop removeFromSuperview];
@@ -493,6 +490,7 @@ static void C9ApplyCallBackground(UIView *root, UIView *anchor) {
         backdrop = [[UIView alloc] init];
         backdrop.tag = signature;
         backdrop.userInteractionEnabled = NO;
+        objc_setAssociatedObject(backdrop, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (backgroundMode == 2) backdrop.backgroundColor = [UIColor blackColor];
         else {
             UIImage *custom = picture ? [UIImage imageWithData:picture] : nil;
@@ -512,7 +510,14 @@ static void C9ApplyCallBackground(UIView *root, UIView *anchor) {
     }
     backdrop.frame = root.bounds;
     for (UIView *child in backdrop.subviews) child.frame = backdrop.bounds;
-    if (backdrop.superview != root || root.subviews.firstObject != backdrop) {
+    if (above && above.superview == root) {
+        NSArray<UIView *> *order = root.subviews;
+        NSUInteger index = [order indexOfObject:backdrop];
+        if (index == NSNotFound || index + 1 != [order indexOfObject:above]) {
+            [backdrop removeFromSuperview];
+            [root insertSubview:backdrop belowSubview:above];
+        }
+    } else if (backdrop.superview != root || root.subviews.firstObject != backdrop) {
         [backdrop removeFromSuperview];
         [root insertSubview:backdrop atIndex:0];
     }
@@ -541,23 +546,6 @@ static void C9StoreIconImages(void) {
     CFPreferencesSetAppValue((__bridge CFStringRef)kIconImagesKey, (__bridge CFDataRef)packed, domain);
     CFPreferencesAppSynchronize(domain);
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR(C9_NOTIFY_PREFS_CHANGED), NULL, NULL, YES);
-}
-
-// Runs in SpringBoard: a copy of the wallpaper for the call screen, see
-// C9CallPicture.
-static void C9ShareWallpaper(void) {
-    NSData *data = C9SettingData(@"callWallpaperImage");
-    static NSData *shared;
-    if (!data || [data isEqualToData:shared]) return;
-    shared = data;
-    NSMutableArray<NSString *> *folders = [NSMutableArray arrayWithObjects:@"/var/mobile/tmp", kCustomBackgroundFolder, nil];
-    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
-    SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
-    id proxy = [proxyClass respondsToSelector:factory] ? ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.InCallService") : nil;
-    NSURL *container = [proxy respondsToSelector:NSSelectorFromString(@"dataContainerURL")] ? [proxy valueForKey:@"dataContainerURL"] : nil;
-    if (container.path) [folders addObject:[container.path stringByAppendingPathComponent:@"tmp"]];
-    [[NSFileManager defaultManager] createDirectoryAtPath:kCustomBackgroundFolder withIntermediateDirectories:YES attributes:nil error:nil];
-    for (NSString *folder in folders) [data writeToFile:[folder stringByAppendingPathComponent:kWallpaperFile] atomically:YES];
 }
 
 static UIImage *C9IconImage(NSString *name, CGFloat diameter) {
@@ -748,22 +736,37 @@ static void C9CollectStatusParts(UIView *view, UILabel *name, UIView *root, NSIn
 // `left` and stands on `baseline` (root coordinates). A line wider than `room`
 // is made smaller.
 static void C9PlaceLine(NSArray<UIView *> *views, UILabel *label, UIView *root, CGFloat left, CGFloat baseline, CGFloat room) {
-    for (UIView *view in views) C9SetLabelTransform(view, CGAffineTransformIdentity);
-    CGFloat lineLeft = CGFLOAT_MAX, lineRight = -CGFLOAT_MAX;
-    for (UIView *view in views) C9ContentEdges(view, root, 0, &lineLeft, &lineRight);
-    if (lineRight <= lineLeft) return;
-    CGFloat lineBaseline = CGRectGetMinY([label convertRect:label.bounds toView:root]) + C9BaselineInLabel(label);
+    // Measured inside each view, so its present transform does not count.
+    CGFloat lineLeft = CGFLOAT_MAX, lineRight = -CGFLOAT_MAX, lineBaseline = 0.0;
+    BOOL hasLabel = NO;
+    for (UIView *view in views) {
+        CGPoint center = C9RestingCenter(view, root);
+        CGFloat dx = center.x - CGRectGetMidX(view.bounds), dy = center.y - CGRectGetMidY(view.bounds);
+        CGFloat l = CGFLOAT_MAX, r = -CGFLOAT_MAX;
+        if (C9ContentEdges(view, view, 0, &l, &r)) {
+            lineLeft = MIN(lineLeft, l + dx);
+            lineRight = MAX(lineRight, r + dx);
+        }
+        if (label == view || [label isDescendantOfView:view]) {
+            lineBaseline = CGRectGetMinY([label convertRect:label.bounds toView:view]) + dy + C9BaselineInLabel(label);
+            hasLabel = YES;
+        }
+    }
+    if (lineRight <= lineLeft || !hasLabel) return;
     CGFloat width = lineRight - lineLeft;
     CGFloat scale = width > room && room > 0.0 ? MAX(0.5, room / width) : 1.0;
     // Whole pixels keep the text sharp.
     CGFloat pixel = root.window.screen.scale ?: 3.0;
     for (UIView *view in views) {
-        CGPoint center = [view.superview convertPoint:view.center toView:root];
+        CGPoint center = C9RestingCenter(view, root);
         CGFloat x = left + scale * (center.x - lineLeft) - center.x;
         CGFloat y = baseline + scale * (center.y - lineBaseline) - center.y;
         C9SetLabelTransform(view, CGAffineTransformMake(scale, 0, 0, scale, round(x * pixel) / pixel, round(y * pixel) / pixel));
     }
 }
+
+// Set when a font changed: the text has a new width after the next layout.
+static BOOL fontsChanged;
 
 static void C9SetLabelWeight(UILabel *label, UIFontWeight weight) {
     NSNumber *current = objc_getAssociatedObject(label, kLabelWeightKey);
@@ -774,12 +777,27 @@ static void C9SetLabelWeight(UILabel *label, UIFontWeight weight) {
     if (![savedFonts objectForKey:label]) [savedFonts setObject:font forKey:label];
     objc_setAssociatedObject(label, kLabelWeightKey, @(weight), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     label.font = font;
+    fontsChanged = YES;
 }
 
 static void C9CollectTextLabels(UIView *view, NSInteger depth, NSMutableArray<UILabel *> *labels) {
     if (!view || depth > 6 || view.hidden || view.alpha < 0.05) return;
     if ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length && view.bounds.size.width > 1.0) [labels addObject:(UILabel *)view];
     for (UIView *subview in view.subviews) C9CollectTextLabels(subview, depth + 1, labels);
+}
+
+#pragma mark - The call
+
+static id C9CallValue(id object, NSString *key) {
+    return [object respondsToSelector:NSSelectorFromString(key)] ? [object valueForKey:key] : nil;
+}
+
+// The TUCall on screen: the one that is on, or the one that is ringing.
+static id C9CurrentCall(void) {
+    Class centerClass = NSClassFromString(@"TUCallCenter");
+    if (![centerClass respondsToSelector:@selector(sharedInstance)]) return nil;
+    id center = [centerClass performSelector:@selector(sharedInstance)];
+    return C9CallValue(center, @"frontmostCall") ?: C9CallValue(center, @"incomingCall");
 }
 
 #pragma mark - Contact photo
@@ -794,18 +812,15 @@ static void C9RestyleSoon(void);
 static UIImage *C9CallContactPhoto(void) {
     static NSString *currentKey;
     static UIImage *currentPhoto;
-    Class centerClass = NSClassFromString(@"TUCallCenter");
     Class storeClass = NSClassFromString(@"CNContactStore");
-    if (![centerClass respondsToSelector:@selector(sharedInstance)] || !storeClass) return nil;
-    id center = [centerClass performSelector:@selector(sharedInstance)];
-    SEL frontmost = NSSelectorFromString(@"frontmostCall");
-    id call = [center respondsToSelector:frontmost] ? ((id (*)(id, SEL))objc_msgSend)(center, frontmost) : nil;
+    if (!storeClass) return nil;
+    id call = C9CurrentCall();
     // Right after a call has ended there is none; keep what is shown.
     if (!call) return currentPhoto;
-    NSString *identifier = [call respondsToSelector:NSSelectorFromString(@"contactIdentifier")] ? [call valueForKey:@"contactIdentifier"] : nil;
-    id handle = [call respondsToSelector:NSSelectorFromString(@"handle")] ? [call valueForKey:@"handle"] : nil;
-    NSString *number = [handle respondsToSelector:NSSelectorFromString(@"value")] ? [handle valueForKey:@"value"] : nil;
-    NSString *displayName = [call respondsToSelector:NSSelectorFromString(@"displayName")] ? [call valueForKey:@"displayName"] : nil;
+    NSString *identifier = C9CallValue(call, @"contactIdentifier");
+    id handle = C9CallValue(call, @"handle");
+    NSString *number = C9CallValue(handle, @"value");
+    NSString *displayName = C9CallValue(call, @"displayName");
     NSString *key = [NSString stringWithFormat:@"%@|%@|%@", identifier ?: @"", number ?: @"", displayName ?: @""];
     if ([key isEqualToString:currentKey]) return currentPhoto;
     currentKey = key;
@@ -881,19 +896,158 @@ static CGFloat C9PlacePhoto(UIView *root, UIImage *photo, CGFloat nameMiddle) {
     return right - kPhotoSize - 8.0;
 }
 
-// The name at the left, the status line under it and the photo at the right.
-static void C9StyleNameAndPhoto(UIView *root) {
-    UIView *photoView = objc_getAssociatedObject(root, kPhotoViewKey);
-    // With two calls the system shows two lines of its own, which look like
-    // iOS 9 already. Only the view for a single call is changed.
+#pragma mark - Contacts with a poster
+
+// For a contact with a poster iOS 17 shows the poster and a large name of its
+// own, and not the labels of a normal call. iOS 9 had no posters: the screen
+// gets the wallpaper and the same name, status line and round photo as for
+// everybody else, written by classic9.
+static const void *kOwnNameKey = &kOwnNameKey;
+static const void *kOwnStatusKey = &kOwnStatusKey;
+static NSHashTable<UIView *> *posterMasks;
+static NSTimer *statusTimer;
+
+// The label iOS writes the name of a normal call in, when it is on screen.
+static UILabel *C9SystemNameLabel(UIView *root, UIView **container, NSMutableArray<UILabel *> *labels) {
     UIView *single = C9FindVisible(root, @"SingleCallParticipantLabelView", 0);
-    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    if (container) *container = single;
     C9CollectTextLabels(single, 0, labels);
     UILabel *name = nil;
     for (UILabel *label in labels) {
         if ([label.superview isKindOfClass:[UIStackView class]]) continue;
         if (!name || label.font.pointSize > name.font.pointSize) name = label;
     }
+    return name;
+}
+
+static BOOL C9NeedsOwnName(UIView *root) {
+    if (backgroundMode == 0 || C9SystemNameLabel(root, NULL, [NSMutableArray array])) return NO;
+    // Two calls: iOS shows two lines of its own.
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    C9CollectTextLabels(C9FindVisible(root, @"MultipleCallParticipantLabelView", 0), 0, labels);
+    if (labels.count) return NO;
+    if ([(NSString *)C9CallValue(C9CurrentCall(), @"displayName") length]) return YES;
+    // After the end of a call there is none any more; what is shown stays.
+    return [objc_getAssociatedObject(root, kOwnNameKey) superview] == root;
+}
+
+static void C9CollectStatusTexts(UIView *view, UIView *root, NSString *name, NSInteger depth, BOOL visible, NSMutableArray<NSString *> *seen, NSMutableArray<NSString *> *unseen) {
+    if (!view || depth > 10 || [view isKindOfClass:[UIControl class]] || objc_getAssociatedObject(view, &kOwnButtonKey)) return;
+    NSString *className = NSStringFromClass([view class]);
+    if ([className containsString:@"NumberPad"] || [className containsString:@"BottomBar"] || [className containsString:@"CallControls"]) return;
+    visible = visible && !view.hidden && view.alpha >= 0.05;
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *text = [[(UILabel *)view text] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        CGFloat y = [view convertPoint:CGPointZero toView:root].y;
+        text = [text stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        // Part of the name only: iOS can write it in two lines.
+        BOOL isName = name.length && [name rangeOfString:text options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (text.length && !isName && y < root.bounds.size.height * 0.45) [visible ? seen : unseen addObject:text];
+    }
+    for (UIView *subview in view.subviews) C9CollectStatusTexts(subview, root, name, depth + 1, visible, seen, unseen);
+}
+
+// What stands under the name: the text iOS shows, else the time of the call.
+static NSString *C9OwnStatusText(UIView *root) {
+    id call = C9CurrentCall();
+    if (!call) return nil;
+    NSString *duration = [C9CallValue(call, @"isConnected") boolValue] ? C9CallValue(call, @"callDurationString") : nil;
+    NSMutableArray<NSString *> *seen = [NSMutableArray array], *unseen = [NSMutableArray array];
+    C9CollectStatusTexts(root, root, C9CallValue(call, @"displayName"), 0, YES, seen, unseen);
+    return seen.firstObject ?: duration ?: unseen.firstObject ?: C9CallValue(call, @"localizedLabel");
+}
+
+static UILabel *C9OwnLabel(UIView *root, const void *key, CGFloat size, UIFontWeight weight, CGFloat white) {
+    UILabel *label = objc_getAssociatedObject(root, key);
+    if (label) return label;
+    label = [[UILabel alloc] init];
+    label.font = [UIFont monospacedDigitSystemFontOfSize:size weight:weight];
+    label.textColor = [UIColor colorWithWhite:1.0 alpha:white];
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.6;
+    label.baselineAdjustment = UIBaselineAdjustmentAlignBaselines;
+    label.textAlignment = NSTextAlignmentLeft;
+    objc_setAssociatedObject(label, &kOwnButtonKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(root, key, label, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return label;
+}
+
+static void C9SetPosterMasks(UIView *root, BOOL on) {
+    if (!on) {
+        for (UIView *view in posterMasks) view.layer.mask = nil;
+        [posterMasks removeAllObjects];
+        return;
+    }
+    // Whatever belongs to the poster and lies above the backdrop.
+    UIView *backdrop = objc_getAssociatedObject(root, kBackgroundKey);
+    BOOL above = NO;
+    for (UIView *view in root.subviews) {
+        if (view == backdrop) above = YES;
+        if (!above || view.layer.mask || objc_getAssociatedObject(view, &kOwnButtonKey) || [view isKindOfClass:[UIControl class]]) continue;
+        NSString *name = NSStringFromClass([view class]);
+        if (![name containsString:@"Poster"] && ![name containsString:@"Hosting"] && ![name containsString:@"CallParticipant"] && ![view isKindOfClass:[UILabel class]]) continue;
+        if (!posterMasks) posterMasks = [NSHashTable weakObjectsHashTable];
+        [posterMasks addObject:view];
+        view.layer.mask = [CALayer layer];
+        C9CallLog(@"poster: masked %@", name);
+    }
+}
+
+static void C9RemoveOwnName(UIView *root) {
+    UILabel *name = objc_getAssociatedObject(root, kOwnNameKey);
+    if (!name.superview) return;
+    [name removeFromSuperview];
+    [objc_getAssociatedObject(root, kOwnStatusKey) removeFromSuperview];
+    [statusTimer invalidate];
+    statusTimer = nil;
+    C9SetPosterMasks(root, NO);
+}
+
+static CGFloat C9PlacePhoto(UIView *root, UIImage *photo, CGFloat nameMiddle);
+
+static void C9PlaceOwnName(UIView *root) {
+    UILabel *name = C9OwnLabel(root, kOwnNameKey, 34.0, UIFontWeightLight, 1.0);
+    UILabel *status = C9OwnLabel(root, kOwnStatusKey, 22.0, UIFontWeightRegular, 0.6);
+    NSString *displayName = C9CallValue(C9CurrentCall(), @"displayName");
+    if (displayName.length) name.text = displayName;
+    NSString *text = C9OwnStatusText(root);
+    if (text.length) status.text = text;
+
+    CGFloat top = root.safeAreaInsets.top + 18.0;
+    CGFloat baseline = top + name.font.ascender;
+    CGFloat right = root.bounds.size.width - 32.0;
+    if (contactPhoto) right = C9PlacePhoto(root, C9CallContactPhoto(), top + name.font.lineHeight / 2.0);
+    else [objc_getAssociatedObject(root, kPhotoViewKey) removeFromSuperview];
+    CGFloat statusBaseline = baseline + (root.bounds.size.width >= 414.0 ? 31.0 : 26.0);
+    name.frame = CGRectMake(32.0, top, right - 32.0, ceil(name.font.lineHeight));
+    status.frame = CGRectMake(32.0, statusBaseline - status.font.ascender, right - 32.0, ceil(status.font.lineHeight));
+    for (UILabel *label in @[name, status]) if (label.superview != root) [root addSubview:label];
+    C9SetPosterMasks(root, YES);
+
+    if (statusTimer) return;
+    __weak UIView *weakRoot = root;
+    statusTimer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+        UIView *view = weakRoot;
+        UILabel *line = view ? objc_getAssociatedObject(view, kOwnStatusKey) : nil;
+        if (!line.window) {
+            [timer invalidate];
+            if (statusTimer == timer) statusTimer = nil;
+            return;
+        }
+        NSString *now = C9OwnStatusText(view);
+        if (now.length && ![now isEqualToString:line.text]) line.text = now;
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:statusTimer forMode:NSRunLoopCommonModes];
+}
+
+// The name at the left, the status line under it and the photo at the right.
+static void C9StyleNameAndPhoto(UIView *root) {
+    UIView *photoView = objc_getAssociatedObject(root, kPhotoViewKey);
+    // With two calls the system shows two lines of its own, which look like
+    // iOS 9 already. Only the view for a single call is changed.
+    UIView *single = nil;
+    NSMutableArray<UILabel *> *labels = [NSMutableArray array];
+    UILabel *name = C9SystemNameLabel(root, &single, labels);
     if (!name) {
         [photoView removeFromSuperview];
         return;
@@ -1061,8 +1215,8 @@ static void C9ClearButtonDisc(UIControl *button) {
 
 #pragma mark - Styling
 
-// Set on a screen that has shown a running call. Only those are styled, and
-// they stay so while iOS shows the keypad, a waiting call or "Call Failed".
+// Set on a screen that has shown a running call. It stays styled while iOS
+// shows the keypad, a waiting call or "Call Failed".
 static const void *kWasInCallKey = &kWasInCallKey;
 
 static UIView *C9FullScreenAncestor(UIView *view, UIView *root) {
@@ -1101,8 +1255,11 @@ static UIView *C9StyleCallScreen(UIView *root) {
     // Contacts more than once and left it behind when the call was over.
     UIView *inner = C9FullScreenAncestor(anchor, root);
     if (inner != root) return inner;
+    // Ringing and dialing look like iOS 9 too, except FaceTime's video screens.
+    BOOL ringing = !gridVisible && C9FindVisible(root, @"PHBottomBar", 0) && C9CurrentCall() && ![C9CallValue(C9CurrentCall(), @"isVideo") boolValue];
     if (gridVisible && ends.count) objc_setAssociatedObject(root, kWasInCallKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (![objc_getAssociatedObject(root, kWasInCallKey) boolValue]) return nil;
+    if (!ringing && ![objc_getAssociatedObject(root, kWasInCallKey) boolValue]) return nil;
+    BOOL ownName = C9NeedsOwnName(root);
 
     NSMutableDictionary<NSNumber *, UIControl *> *buttons = [NSMutableDictionary dictionary];
     if (sample) {
@@ -1123,7 +1280,7 @@ static UIView *C9StyleCallScreen(UIView *root) {
         if (!C9EffectivelyVisible(button, root)) continue;
         [shown addObject:[NSString stringWithFormat:@"%ld=%@", (long)C9RoleOrApp(button), C9FirstSymbol(button, 0) ?: @"-"]];
     }
-    NSString *state = [NSString stringWithFormat:@"six buttons %@, on screen: %@", gridVisible ? @"visible" : @"hidden", [shown componentsJoinedByString:@", "]];
+    NSString *state = [NSString stringWithFormat:@"six buttons %@%@, on screen: %@", gridVisible ? @"visible" : @"hidden", ownName ? @", poster" : @"", [shown componentsJoinedByString:@", "]];
     if (![state isEqualToString:loggedState]) {
         loggedState = state;
         C9CallLog(@"%@ (%.0fx%.0f)", state, width, height);
@@ -1138,7 +1295,16 @@ static UIView *C9StyleCallScreen(UIView *root) {
         }
     }
 
-    C9ApplyCallBackground(root, sample ?: participants);
+    UIView *above = nil;
+    if (ownName) {
+        for (UIView *view in root.subviews) {
+            NSString *name = NSStringFromClass([view class]);
+            if (![name containsString:@"BottomBar"] && ![name containsString:@"CallControls"] && !(sample && [sample isDescendantOfView:view])) continue;
+            above = view;
+            break;
+        }
+    }
+    C9ApplyCallBackground(root, sample ?: participants, above);
 
     [UIView performWithoutAnimation:^{
         if (classicButtons) {
@@ -1234,7 +1400,11 @@ static UIView *C9StyleCallScreen(UIView *root) {
                 C9MoveCenter(end, center, root, C9CaptionForButton(end));
             }
         }
-        C9StyleNameAndPhoto(root);
+        if (ownName) C9PlaceOwnName(root);
+        else {
+            C9RemoveOwnName(root);
+            C9StyleNameAndPhoto(root);
+        }
     }];
     return nil;
 }
@@ -1282,10 +1452,14 @@ static NSHashTable<UIView *> *styledRoots;
 // Puts everything back as the system had it.
 static void C9RestoreAllCallScreens(void) {
     C9RestoreBackgrounds();
+    C9SetPosterMasks(nil, NO);
+    [statusTimer invalidate];
+    statusTimer = nil;
     for (UIView *root in styledRoots) {
         [objc_getAssociatedObject(root, kBackgroundKey) removeFromSuperview];
         objc_setAssociatedObject(root, kBackgroundKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        for (NSValue *key in @[[NSValue valueWithPointer:kContactsButtonKey], [NSValue valueWithPointer:kAddButtonKey], [NSValue valueWithPointer:kPhotoViewKey]]) {
+        for (NSValue *key in @[[NSValue valueWithPointer:kContactsButtonKey], [NSValue valueWithPointer:kAddButtonKey], [NSValue valueWithPointer:kPhotoViewKey],
+                               [NSValue valueWithPointer:kOwnNameKey], [NSValue valueWithPointer:kOwnStatusKey]]) {
             [objc_getAssociatedObject(root, key.pointerValue) removeFromSuperview];
             objc_setAssociatedObject(root, key.pointerValue, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -1317,35 +1491,46 @@ static UIView *C9StyleNow(UIView *root) {
 //
 // C9FlushStyling runs at the end of every turn of the run loop, right before
 // Core Animation draws, and once more when a layout took place in between.
+//
+// Styling changes views, and so causes layouts of its own. Those are carried
+// out here and not counted: in 2.8.14 they were, and the screen was styled
+// again and again without end.
 static BOOL styleNeeded;
 static BOOL flushing;
+static BOOL ownLayout;
+
+static void C9StyleAll(void) {
+    NSMutableArray<UIView *> *queue = [NSMutableArray array];
+    for (UIView *root in styledRoots.allObjects) if (root.window) [queue addObject:root];
+    for (NSUInteger i = 0; i < queue.count && i < 16; i++) {
+        UIView *root = queue[i];
+        UIView *inner = C9StyleNow(root);
+        if (inner) {
+            [styledRoots removeObject:root];
+            [styledRoots addObject:inner];
+            if (![queue containsObject:inner]) [queue addObject:inner];
+        } else [root layoutIfNeeded];
+    }
+}
 
 static void C9FlushStyling(void) {
     if (flushing || !moduleOn || !styledRoots.count) return;
     flushing = YES;
-    // The second pass is for layouts caused by the first, such as a text that
-    // became narrower. Never more than three: this must not become a loop.
-    for (NSInteger pass = 0; pass < 3; pass++) {
-        NSMutableArray<UIView *> *queue = [NSMutableArray array];
-        for (UIView *root in styledRoots.allObjects) if (root.window) [queue addObject:root];
-        for (UIView *root in queue) [root layoutIfNeeded];
-        if (!styleNeeded) break;
-        styleNeeded = NO;
-        for (NSUInteger i = 0; i < queue.count && i < 16; i++) {
-            UIView *root = queue[i];
-            UIView *inner = C9StyleNow(root);
-            if (!inner) continue;
-            [styledRoots removeObject:root];
-            [styledRoots addObject:inner];
-            if (![queue containsObject:inner]) [queue addObject:inner];
-        }
+    for (UIView *root in styledRoots.allObjects) if (root.window) [root layoutIfNeeded];
+    if (styleNeeded) {
+        ownLayout = YES;
+        fontsChanged = NO;
+        C9StyleAll();
+        // A text in a new font has another width.
+        if (fontsChanged) C9StyleAll();
+        ownLayout = NO;
     }
     styleNeeded = NO;
     flushing = NO;
 }
 
 static void C9NeedsStyling(void) {
-    if (styleNeeded || !moduleOn) return;
+    if (styleNeeded || ownLayout || !moduleOn) return;
     // A screen that never comes to rest is styled ten times a second, no more.
     static CFAbsoluteTime second = 0;
     static NSUInteger count = 0;
@@ -1356,9 +1541,11 @@ static void C9NeedsStyling(void) {
         second = now;
         count = 0;
     }
-    if (++count > 400) {
+    if (++count > 200) {
         waiting = YES;
-        C9CallLog(@"styling slowed down");
+        static BOOL logged = NO;
+        if (!logged) C9CallLog(@"styling slowed down");
+        logged = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             waiting = NO;
             styleNeeded = YES;
@@ -1516,13 +1703,11 @@ static void C9OpenPhone(CFNotificationCenterRef center, void *observer, CFString
     if (C9IsSpringBoard()) {
         dispatch_async(dispatch_get_main_queue(), ^{
             C9StoreIconImages();
-            C9ShareWallpaper();
         });
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, C9OpenPhone, CFSTR(C9_NOTIFY_OPEN_PHONE), NULL,
                                         CFNotificationSuspensionBehaviorDeliverImmediately);
         [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             C9StoreIconImages();
-            C9ShareWallpaper();
         }];
         return;
     }
@@ -1530,9 +1715,8 @@ static void C9OpenPhone(CFNotificationCenterRef center, void *observer, CFString
     C9CallReadSettings();
     C9CallLog(@"--- InCallService started, classic9 call module on (background %ld, layout %d, rings %d, icons %d)",
               (long)backgroundMode, classicLayout, classicButtons, classicIcons);
-    NSArray *keys = CFBridgingRelease(CFPreferencesCopyKeyList((__bridge CFStringRef)C9PrefsDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
-    C9CallLog(@"settings read: %lu, wallpaper: %lu bytes (%@), own icons: %@", (unsigned long)keys.count, (unsigned long)C9CallPicture().length,
-              C9SettingData(@"callWallpaperImage") ? @"settings" : @"file", C9SettingData(kIconImagesKey) ? @"yes" : @"no");
+    C9CallLog(@"settings from %@, wallpaper: %lu bytes, own icons: %@", C9SettingsSource(), (unsigned long)C9CallPicture().length,
+              C9SettingData(kIconImagesKey) ? @"yes" : @"no");
     %init(C9Call);
     C9StartStyling();
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {

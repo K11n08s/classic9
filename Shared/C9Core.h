@@ -36,6 +36,8 @@ NSString *C9SettingString(NSString *key, NSString *fallback);
 NSData *C9SettingData(NSString *key);
 // Re-reads settings from disk and posts C9SettingsDidChangeNotification.
 void C9ReloadSettings(void);
+// Where the settings were read from, for the call log.
+NSString *C9SettingsSource(void);
 // The master switch on the root settings page.
 BOOL C9TweakEnabled(void);
 
