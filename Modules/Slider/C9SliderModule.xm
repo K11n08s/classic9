@@ -18,6 +18,7 @@
 @interface SBUIPasscodeLockViewBase : UIView
 - (void)setUsesBiometricPresentation:(BOOL)uses;
 - (void)setBackgroundAlpha:(double)alpha;
+- (void)setCustomBackgroundColor:(UIColor *)color;
 - (void)setKeypadVisible:(BOOL)visible animated:(BOOL)animated;
 @end
 @interface CSPasscodeViewController : UIViewController
@@ -235,6 +236,26 @@ static UIView *C9FindSubview(UIView *root, NSString *className) {
     return nil;
 }
 
+// A passcode view made by the factory has a black background of its own, which
+// covered the wallpaper as it came in. Only the text and the keys may show:
+// everything that spans the screen loses its color, and is hidden if there is
+// nothing in it.
+static void C9ClearBackground(UIView *view, CGSize screen) {
+    if ([view isKindOfClass:[UIControl class]] || [view isKindOfClass:[UILabel class]]) return;
+    CGSize size = view.bounds.size;
+    if (size.width >= screen.width * 0.9 && size.height >= screen.height * 0.6) {
+        view.opaque = NO;
+        view.backgroundColor = [UIColor clearColor];
+        view.layer.contents = nil;
+        for (CALayer *layer in view.layer.sublayers) {
+            // Plain layers only; the others belong to subviews.
+            if (![layer.delegate isKindOfClass:[UIView class]] && layer.bounds.size.height >= screen.height * 0.6) layer.hidden = YES;
+        }
+        if (view != keypadCopy && view.subviews.count == 0) view.hidden = YES;
+    }
+    for (UIView *subview in view.subviews) C9ClearBackground(subview, screen);
+}
+
 static void C9MakeKeypad(void) {
     if (keypadCopy || !sliderEnabled) return;
     Class factory = NSClassFromString(@"SBUIPasscodeLockViewFactory");
@@ -247,6 +268,7 @@ static void C9MakeKeypad(void) {
         if (!keypadClass || ![view isKindOfClass:keypadClass]) return;
         SBUIPasscodeLockViewBase *lockView = (SBUIPasscodeLockViewBase *)view;
         if ([lockView respondsToSelector:@selector(setUsesBiometricPresentation:)]) [lockView setUsesBiometricPresentation:NO];
+        if ([lockView respondsToSelector:@selector(setCustomBackgroundColor:)]) [lockView setCustomBackgroundColor:[UIColor clearColor]];
         if ([lockView respondsToSelector:@selector(setBackgroundAlpha:)]) [lockView setBackgroundAlpha:0.0];
         if ([lockView respondsToSelector:@selector(setKeypadVisible:animated:)]) [lockView setKeypadVisible:YES animated:NO];
     } @catch (NSException *exception) {
@@ -280,6 +302,7 @@ static void C9PlaceKeypad(void) {
     if (keypadCopy.superview != keypadStage) [keypadStage addSubview:keypadCopy];
     keypadCopy.frame = CGRectMake(-size.width, 0.0, size.width, size.height);
     [keypadCopy layoutIfNeeded];
+    C9ClearBackground(keypadCopy, size);
     [slidingViews addObject:keypadStage];
 }
 
@@ -363,6 +386,7 @@ static void C9PasscodeWillDisappear(UIView *passcode) {
     // Cancelled: the keypad leaves to the left and the lock screen comes back.
     if (keypadCopy && keypadStage && passcode) {
         passcode.layer.mask = [CALayer layer];
+        C9ClearBackground(keypadCopy, keypadStage.bounds.size);
         keypadStage.hidden = NO;
     }
     C9SlideContentTo(0.0, 0.35);
