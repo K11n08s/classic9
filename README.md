@@ -36,7 +36,8 @@ SlideToUnlock17x packages.
   `pause`, `forward`, `rewind`, `volume-min`, `volume-max` and `volume-thumb` in
   `Resources/iOS9/Music/` ship with the package; the same names in
   `/var/mobile/Library/classic9/Music/` on the device come first.
-- **Call** – iOS 9 in-call screen: name centered above the status line in a light font, ring
+- **Call** – iOS 9 in-call screen: name above the status line at the left in a light
+  font, the contact's photo in a circle at the right, ring
   buttons in the iOS 9 order (with Contacts back in the sixth place) in the middle of
   the screen, the End button alone at the bottom and your lock screen wallpaper
   blurred behind, picked up automatically. Buttons are
