@@ -229,6 +229,18 @@ static NSMapTable<UIView *, NSDictionary *> *savedViews;
 static NSMapTable<CALayer *, NSDictionary *> *savedLayers;
 static NSMapTable<UILabel *, UIFont *> *savedFonts;
 static NSHashTable<UIView *> *movedLabels;
+static NSHashTable<UIView *> *maskedGlyphs;
+
+// The font weight a label is kept at. The system sets the fonts of the name
+// and the status line again every second, with the call time; the hooks on
+// UILabel give it this weight on the way in.
+static const void *kLabelWeightKey = &kLabelWeightKey;
+
+static UIFont *C9FontForLabel(UILabel *label, UIFont *font) {
+    NSNumber *weight = font ? objc_getAssociatedObject(label, kLabelWeightKey) : nil;
+    // Digits of equal width: the line does not move while the time counts.
+    return weight ? [UIFont monospacedDigitSystemFontOfSize:font.pointSize weight:weight.doubleValue] : font;
+}
 
 static id C9OrNull(id value) { return value ?: (id)[NSNull null]; }
 static id C9NullToNil(id value) { return value == [NSNull null] ? nil : value; }
@@ -273,7 +285,12 @@ static void C9RestoreSavedState(void) {
         layer.backgroundColor = (__bridge CGColorRef)C9NullToNil(saved[@"color"]);
         if ([layer isKindOfClass:[CAShapeLayer class]]) ((CAShapeLayer *)layer).fillColor = (__bridge CGColorRef)C9NullToNil(saved[@"fill"]);
     }
-    for (UILabel *label in savedFonts) label.font = [savedFonts objectForKey:label];
+    for (UILabel *label in savedFonts) {
+        objc_setAssociatedObject(label, kLabelWeightKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        label.font = [savedFonts objectForKey:label];
+    }
+    for (UIView *glyph in maskedGlyphs) glyph.layer.mask = nil;
+    [maskedGlyphs removeAllObjects];
     for (UIView *label in movedLabels) label.transform = CGAffineTransformIdentity;
     [savedViews removeAllObjects];
     [savedLayers removeAllObjects];
@@ -347,10 +364,17 @@ static NSString *const kWallpaperFile = @"classic9-call-wallpaper.jpg";
 static NSData *C9CallPicture(void) {
     NSData *data = C9SettingData(@"callBackgroundImage") ?: C9SettingData(@"callWallpaperImage");
     if (data) return data;
+    // Styling runs often; the files are looked at every ten seconds at most.
+    static NSData *fileData;
+    static CFAbsoluteTime checked = 0;
+    if (checked > 0 && CFAbsoluteTimeGetCurrent() - checked < 10.0) return fileData;
+    checked = CFAbsoluteTimeGetCurrent();
     data = [NSData dataWithContentsOfFile:[NSTemporaryDirectory() stringByAppendingPathComponent:kWallpaperFile]];
+    fileData = data;
     if (data) return data;
     for (NSString *name in @[@"call-background.jpg", @"call-background.jpeg", @"call-background.png", kWallpaperFile]) {
         data = [NSData dataWithContentsOfFile:[kCustomBackgroundFolder stringByAppendingPathComponent:name]];
+        fileData = data;
         if (data) return data;
     }
     return nil;
@@ -668,36 +692,88 @@ static CGFloat C9BaselineInLabel(UILabel *label) {
     return (label.bounds.size.height - label.font.lineHeight) / 2.0 + label.font.ascender;
 }
 
-// Moves a label, or a stack with a label in it, so that its text starts at
-// `left` and stands on `baseline` (root coordinates), whatever alignment the
-// label uses. Text wider than `room` is made smaller.
-static CGAffineTransform C9TextTransform(UIView *view, UILabel *label, UIView *root, CGFloat left, CGFloat baseline, CGFloat room) {
-    CGRect frame = [view.superview convertRect:view.frame toView:root];
-    CGFloat textLeft = 0.0, textWidth = frame.size.width;
-    CGFloat textBaseline = C9BaselineInLabel(label);
-    if (view == label) {
-        textWidth = MIN([label sizeThatFits:CGSizeMake(CGFLOAT_MAX, frame.size.height)].width, frame.size.width);
-        NSTextAlignment alignment = label.textAlignment;
-        if (alignment == NSTextAlignmentNatural) {
-            alignment = label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft ? NSTextAlignmentRight : NSTextAlignmentLeft;
-        }
-        if (alignment == NSTextAlignmentCenter) textLeft = (frame.size.width - textWidth) / 2.0;
-        else if (alignment == NSTextAlignmentRight) textLeft = frame.size.width - textWidth;
-    } else {
-        textBaseline += [label.superview convertPoint:label.frame.origin toView:view].y;
+// Left and right edge of the text in a label, in root coordinates.
+static void C9TextEdges(UILabel *label, UIView *root, CGFloat *left, CGFloat *right) {
+    CGRect frame = [label convertRect:label.bounds toView:root];
+    CGFloat width = MIN([label sizeThatFits:CGSizeMake(CGFLOAT_MAX, label.bounds.size.height)].width, frame.size.width);
+    NSTextAlignment alignment = label.textAlignment;
+    if (alignment == NSTextAlignmentNatural) {
+        alignment = label.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft ? NSTextAlignmentRight : NSTextAlignmentLeft;
     }
-    CGFloat scale = textWidth > room && room > 0.0 ? MAX(0.5, room / textWidth) : 1.0;
-    // The transform works around the center of the view.
-    CGFloat x = left - (CGRectGetMidX(frame) + scale * (textLeft - frame.size.width / 2.0));
-    CGFloat y = baseline - (CGRectGetMidY(frame) + scale * (textBaseline - frame.size.height / 2.0));
-    return CGAffineTransformMake(scale, 0, 0, scale, x, y);
+    *left = CGRectGetMinX(frame);
+    if (alignment == NSTextAlignmentCenter) *left += (frame.size.width - width) / 2.0;
+    else if (alignment == NSTextAlignmentRight) *left += frame.size.width - width;
+    *right = *left + width;
 }
 
-static void C9SetLabelWeight(UILabel *label, UIFontWeight weight, NSString *weightName) {
-    if ([label.font.fontName.lowercaseString containsString:weightName]) return;
+// Widens left...right by every text and picture in a view.
+static BOOL C9ContentEdges(UIView *view, UIView *root, NSInteger depth, CGFloat *left, CGFloat *right) {
+    if (!view || depth > 6 || view.hidden || view.alpha < 0.05) return NO;
+    CGFloat l = 0.0, r = 0.0;
+    BOOL found = NO;
+    if ([view isKindOfClass:[UILabel class]] && [(UILabel *)view text].length && view.bounds.size.width > 1.0) {
+        C9TextEdges((UILabel *)view, root, &l, &r);
+        found = YES;
+    } else if ([view isKindOfClass:[UIImageView class]] && ((UIImageView *)view).image && view.bounds.size.width > 4.0) {
+        CGRect frame = [view convertRect:view.bounds toView:root];
+        l = CGRectGetMinX(frame);
+        r = CGRectGetMaxX(frame);
+        found = YES;
+    }
+    if (found) {
+        *left = MIN(*left, l);
+        *right = MAX(*right, r);
+    }
+    for (UIView *subview in view.subviews) found = C9ContentEdges(subview, root, depth + 1, left, right) || found;
+    return found;
+}
+
+// Everything next to the name: the status line and the icon of the app that
+// placed the call, wherever iOS keeps them.
+static void C9CollectStatusParts(UIView *view, UILabel *name, UIView *root, NSInteger depth, NSMutableArray<UIView *> *parts) {
+    if (depth > 8) return;
+    for (UIView *subview in view.subviews) {
+        if (subview == name || subview.hidden || subview.alpha < 0.05 || [subview isKindOfClass:[UIControl class]]) continue;
+        if (objc_getAssociatedObject(subview, &kOwnButtonKey)) continue;
+        if ([name isDescendantOfView:subview]) {
+            C9CollectStatusParts(subview, name, root, depth + 1, parts);
+            continue;
+        }
+        CGFloat left = CGFLOAT_MAX, right = -CGFLOAT_MAX;
+        if (C9ContentEdges(subview, root, 0, &left, &right)) [parts addObject:subview];
+    }
+}
+
+// Moves views that form one line of text together, so that the line starts at
+// `left` and stands on `baseline` (root coordinates). A line wider than `room`
+// is made smaller.
+static void C9PlaceLine(NSArray<UIView *> *views, UILabel *label, UIView *root, CGFloat left, CGFloat baseline, CGFloat room) {
+    for (UIView *view in views) C9SetLabelTransform(view, CGAffineTransformIdentity);
+    CGFloat lineLeft = CGFLOAT_MAX, lineRight = -CGFLOAT_MAX;
+    for (UIView *view in views) C9ContentEdges(view, root, 0, &lineLeft, &lineRight);
+    if (lineRight <= lineLeft) return;
+    CGFloat lineBaseline = CGRectGetMinY([label convertRect:label.bounds toView:root]) + C9BaselineInLabel(label);
+    CGFloat width = lineRight - lineLeft;
+    CGFloat scale = width > room && room > 0.0 ? MAX(0.5, room / width) : 1.0;
+    // Whole pixels keep the text sharp.
+    CGFloat pixel = root.window.screen.scale ?: 3.0;
+    for (UIView *view in views) {
+        CGPoint center = [view.superview convertPoint:view.center toView:root];
+        CGFloat x = left + scale * (center.x - lineLeft) - center.x;
+        CGFloat y = baseline + scale * (center.y - lineBaseline) - center.y;
+        C9SetLabelTransform(view, CGAffineTransformMake(scale, 0, 0, scale, round(x * pixel) / pixel, round(y * pixel) / pixel));
+    }
+}
+
+static void C9SetLabelWeight(UILabel *label, UIFontWeight weight) {
+    NSNumber *current = objc_getAssociatedObject(label, kLabelWeightKey);
+    if (current && fabs(current.doubleValue - weight) < 0.001) return;
     if (!savedFonts) savedFonts = [NSMapTable weakToStrongObjectsMapTable];
-    if (![savedFonts objectForKey:label]) [savedFonts setObject:label.font forKey:label];
-    label.font = [UIFont systemFontOfSize:label.font.pointSize weight:weight];
+    UIFont *font = label.font;
+    if (!font) return;
+    if (![savedFonts objectForKey:label]) [savedFonts setObject:font forKey:label];
+    objc_setAssociatedObject(label, kLabelWeightKey, @(weight), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    label.font = font;
 }
 
 static void C9CollectTextLabels(UIView *view, NSInteger depth, NSMutableArray<UILabel *> *labels) {
@@ -712,7 +788,6 @@ static const void *kPhotoViewKey = &kPhotoViewKey;
 static const CGFloat kPhotoSize = 64.0;
 
 static void C9RestyleSoon(void);
-static void C9ScheduleCallStyling(UIView *root);
 
 // The photo of the contact the call is with, or nil. It is looked up once per
 // contact in the background; the screen is styled again when it is there.
@@ -730,7 +805,8 @@ static UIImage *C9CallContactPhoto(void) {
     NSString *identifier = [call respondsToSelector:NSSelectorFromString(@"contactIdentifier")] ? [call valueForKey:@"contactIdentifier"] : nil;
     id handle = [call respondsToSelector:NSSelectorFromString(@"handle")] ? [call valueForKey:@"handle"] : nil;
     NSString *number = [handle respondsToSelector:NSSelectorFromString(@"value")] ? [handle valueForKey:@"value"] : nil;
-    NSString *key = [NSString stringWithFormat:@"%@|%@", identifier ?: @"", number ?: @""];
+    NSString *displayName = [call respondsToSelector:NSSelectorFromString(@"displayName")] ? [call valueForKey:@"displayName"] : nil;
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@", identifier ?: @"", number ?: @"", displayName ?: @""];
     if ([key isEqualToString:currentKey]) return currentPhoto;
     currentKey = key;
     currentPhoto = nil;
@@ -742,10 +818,20 @@ static UIImage *C9CallContactPhoto(void) {
             NSArray *keys = @[@"thumbnailImageData", @"imageData"];
             CNContact *contact = identifier.length ? [store unifiedContactWithIdentifier:identifier keysToFetch:(id)keys error:nil] : nil;
             Class numberClass = NSClassFromString(@"CNPhoneNumber");
-            // Calls of other apps may come with a number only.
-            if (!contact && number.length >= 7 && ![number containsString:@"@"]) {
-                NSPredicate *predicate = [NSClassFromString(@"CNContact") predicateForContactsMatchingPhoneNumber:[numberClass phoneNumberWithStringValue:number]];
+            // Calls of other apps may come with a number only, as digits or as
+            // digits@server.
+            NSString *digits = [number componentsSeparatedByString:@"@"].firstObject;
+            BOOL isNumber = digits.length >= 7 && [digits rangeOfCharacterFromSet:[NSCharacterSet letterCharacterSet]].location == NSNotFound;
+            if (!contact && isNumber) {
+                if ([number containsString:@"@"] && ![digits hasPrefix:@"+"]) digits = [@"+" stringByAppendingString:digits];
+                NSPredicate *predicate = [NSClassFromString(@"CNContact") predicateForContactsMatchingPhoneNumber:[numberClass phoneNumberWithStringValue:digits]];
                 contact = [store unifiedContactsMatchingPredicate:predicate keysToFetch:(id)keys error:nil].firstObject;
+            }
+            // Or with a name only; used when exactly one contact has it.
+            if (!contact && displayName.length) {
+                NSPredicate *predicate = [NSClassFromString(@"CNContact") predicateForContactsMatchingName:displayName];
+                NSArray<CNContact *> *matches = [store unifiedContactsMatchingPredicate:predicate keysToFetch:(id)keys error:nil];
+                if (matches.count == 1) contact = matches.firstObject;
             }
             found = contact != nil;
             NSData *data = contact.thumbnailImageData ?: contact.imageData;
@@ -817,7 +903,7 @@ static void C9StyleNameAndPhoto(UIView *root) {
     CGFloat baseline = root.safeAreaInsets.top + 18.0 + name.font.ascender;
     CGFloat right = root.bounds.size.width - 32.0;
     if (nameFirst) {
-        C9SetLabelWeight(name, UIFontWeightLight, @"light");
+        C9SetLabelWeight(name, UIFontWeightLight);
         baseline = root.safeAreaInsets.top + 18.0 + name.font.ascender;
     } else {
         CGRect frame = [name.superview convertRect:name.frame toView:root];
@@ -829,15 +915,21 @@ static void C9StyleNameAndPhoto(UIView *root) {
     if (!nameFirst) return;
 
     CGFloat left = 32.0;
-    C9SetLabelTransform(name, CGAffineTransformIdentity);
-    C9SetLabelTransform(name, C9TextTransform(name, name, root, left, baseline, right - left));
+    C9PlaceLine(@[name], name, root, left, baseline, right - left);
     if (!status) return;
-    C9SetLabelWeight(status, UIFontWeightRegular, @"regular");
-    // The status line can have an app's icon in front of it, in the same stack.
-    UIView *line = [status.superview isKindOfClass:[UIStackView class]] ? status.superview : status;
-    C9SetLabelTransform(line, CGAffineTransformIdentity);
+    C9SetLabelWeight(status, UIFontWeightRegular);
+    UIView *area = single;
+    while (area.superview && area != root && ![NSStringFromClass([area class]) containsString:@"CallParticipantsView"]) area = area.superview;
+    NSMutableArray<UIView *> *parts = [NSMutableArray array];
+    C9CollectStatusParts(area == root ? single : area, name, root, 0, parts);
+    // In case the icon is kept beside the labels and not among them.
+    for (UIView *view in root.subviews) {
+        if (![view isKindOfClass:[UIImageView class]] || view.hidden || view.alpha < 0.05 || objc_getAssociatedObject(view, &kOwnButtonKey)) continue;
+        CGSize size = view.bounds.size;
+        if (size.width > 4.0 && size.width <= 40.0 && size.height <= 40.0 && view.center.y < root.bounds.size.height * 0.3) [parts addObject:view];
+    }
     CGFloat statusBaseline = baseline + (root.bounds.size.width >= 414.0 ? 31.0 : 26.0);
-    C9SetLabelTransform(line, C9TextTransform(line, status, root, left, statusBaseline, right - left));
+    C9PlaceLine(parts, status, root, left, statusBaseline, right - left);
 }
 
 #pragma mark - Icon overlay
@@ -853,7 +945,7 @@ static UIImageView *C9SymbolImageView(UIView *view, NSInteger depth) {
 }
 
 // The iOS 9 icons are drawn in code and laid over the system icon, which is
-// only made invisible. The system can change its own icon as often as it
+// only masked. The system can change its own icon as often as it
 // likes; nothing is replaced, so nothing fights over it.
 static const void *kIconOverlayKey = &kIconOverlayKey;
 
@@ -872,15 +964,30 @@ static NSString *C9IconNameForRole(C9CallRole role) {
     }
 }
 
+// The system icon is masked away. Its alpha is no use: iOS sets that again
+// whenever the button is pressed or changes, and then both icons showed.
+static void C9MaskGlyphs(UIView *view, NSInteger depth, BOOL masked) {
+    if (!view || depth > 6 || objc_getAssociatedObject(view, &kOwnButtonKey)) return;
+    if ([view isKindOfClass:[UIImageView class]]) {
+        if (masked && !view.layer.mask) {
+            if (!maskedGlyphs) maskedGlyphs = [NSHashTable weakObjectsHashTable];
+            [maskedGlyphs addObject:view];
+            view.layer.mask = [CALayer layer];
+        } else if (!masked && [maskedGlyphs containsObject:view]) {
+            [maskedGlyphs removeObject:view];
+            view.layer.mask = nil;
+        }
+    }
+    for (UIView *subview in view.subviews) C9MaskGlyphs(subview, depth + 1, masked);
+}
+
 static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     UIImageView *glyph = C9SymbolImageView(button, 0);
     NSString *name = C9IconNameForRole(role);
     UIImageView *overlay = objc_getAssociatedObject(button, kIconOverlayKey);
     if (!glyph || !name || !classicIcons) {
-        if (overlay.superview) {
-            [overlay removeFromSuperview];
-            glyph.alpha = 1.0;
-        }
+        [overlay removeFromSuperview];
+        C9MaskGlyphs(button, 0, NO);
         return;
     }
     CGFloat size = round(button.bounds.size.width);
@@ -897,7 +1004,7 @@ static void C9ApplyClassicIcon(UIControl *button, C9CallRole role) {
     // Centered on the circle, which is the top part of a button with a caption.
     overlay.center = CGPointMake(button.bounds.size.width / 2.0, button.bounds.size.width / 2.0);
     overlay.tintColor = button.isSelected ? [UIColor blackColor] : [UIColor whiteColor];
-    if (glyph.alpha > 0.0) glyph.alpha = 0.0;
+    C9MaskGlyphs(button, 0, YES);
 }
 
 // The first levels of the call screen, for the log.
@@ -964,8 +1071,9 @@ static UIView *C9FullScreenAncestor(UIView *view, UIView *root) {
     return root;
 }
 
-static void C9StyleCallScreen(UIView *root) {
-    if (!root.window) return;
+// Returns another view when that is the one to style instead.
+static UIView *C9StyleCallScreen(UIView *root) {
+    if (!root.window) return nil;
     CGFloat width = root.bounds.size.width;
     CGFloat height = root.bounds.size.height;
 
@@ -986,18 +1094,15 @@ static void C9StyleCallScreen(UIView *root) {
     }
     UIView *participants = C9FindVisible(root, @"CallParticipantsView", 0);
     UIView *anchor = sample ?: participants;
-    if (!anchor) return;
+    if (!anchor) return nil;
 
     // The call screen lies inside other full-screen views with controllers of
     // their own. Only the innermost one is styled: doing it in several placed
     // Contacts more than once and left it behind when the call was over.
     UIView *inner = C9FullScreenAncestor(anchor, root);
-    if (inner != root) {
-        C9ScheduleCallStyling(inner);
-        return;
-    }
+    if (inner != root) return inner;
     if (gridVisible && ends.count) objc_setAssociatedObject(root, kWasInCallKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (![objc_getAssociatedObject(root, kWasInCallKey) boolValue]) return;
+    if (![objc_getAssociatedObject(root, kWasInCallKey) boolValue]) return nil;
 
     NSMutableDictionary<NSNumber *, UIControl *> *buttons = [NSMutableDictionary dictionary];
     if (sample) {
@@ -1131,6 +1236,7 @@ static void C9StyleCallScreen(UIView *root) {
         }
         C9StyleNameAndPhoto(root);
     }];
+    return nil;
 }
 
 #pragma mark - Layout dump
@@ -1170,10 +1276,7 @@ static void C9CallDumpArmed(CFNotificationCenterRef center, void *observer, CFSt
     dumpArmed = YES;
 }
 
-// Styling runs right after the layout pass, never inside it, and at most
-// about ten times a second per screen. Changes made while styling can cause
-// another layout pass; this keeps that from turning into a loop that freezes
-// the call screen.
+// The call screens that are styled, see C9FlushStyling.
 static NSHashTable<UIView *> *styledRoots;
 
 // Puts everything back as the system had it.
@@ -1198,49 +1301,129 @@ static void C9RestoreAllCallScreens(void) {
     C9RestoreSavedState();
 }
 
-static void C9StyleNow(UIView *root) {
+static UIView *C9StyleNow(UIView *root) {
     @try {
-        C9StyleCallScreen(root);
+        return C9StyleCallScreen(root);
     } @catch (NSException *exception) {
         C9CallLog(@"styling failed: %@", exception);
     }
+    return nil;
 }
 
-static const void *kStylePendingKey = &kStylePendingKey;
-static const void *kStyleTimeKey = &kStyleTimeKey;
+// Styling happens in the same step in which iOS changes the screen, before
+// that change is drawn. It used to follow up to 0.1 s later, and every second,
+// when iOS writes the call time, its own fonts and places showed for a moment;
+// so did its six buttons, which it makes anew whenever one of them is tapped.
+//
+// C9FlushStyling runs at the end of every turn of the run loop, right before
+// Core Animation draws, and once more when a layout took place in between.
+static BOOL styleNeeded;
+static BOOL flushing;
 
-static void C9ScheduleCallStyling(UIView *root) {
+static void C9FlushStyling(void) {
+    if (flushing || !moduleOn || !styledRoots.count) return;
+    flushing = YES;
+    // The second pass is for layouts caused by the first, such as a text that
+    // became narrower. Never more than three: this must not become a loop.
+    for (NSInteger pass = 0; pass < 3; pass++) {
+        NSMutableArray<UIView *> *queue = [NSMutableArray array];
+        for (UIView *root in styledRoots.allObjects) if (root.window) [queue addObject:root];
+        for (UIView *root in queue) [root layoutIfNeeded];
+        if (!styleNeeded) break;
+        styleNeeded = NO;
+        for (NSUInteger i = 0; i < queue.count && i < 16; i++) {
+            UIView *root = queue[i];
+            UIView *inner = C9StyleNow(root);
+            if (!inner) continue;
+            [styledRoots removeObject:root];
+            [styledRoots addObject:inner];
+            if (![queue containsObject:inner]) [queue addObject:inner];
+        }
+    }
+    styleNeeded = NO;
+    flushing = NO;
+}
+
+static void C9NeedsStyling(void) {
+    if (styleNeeded || !moduleOn) return;
+    // A screen that never comes to rest is styled ten times a second, no more.
+    static CFAbsoluteTime second = 0;
+    static NSUInteger count = 0;
+    static BOOL waiting = NO;
+    if (waiting) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - second > 1.0) {
+        second = now;
+        count = 0;
+    }
+    if (++count > 400) {
+        waiting = YES;
+        C9CallLog(@"styling slowed down");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            waiting = NO;
+            styleNeeded = YES;
+        });
+        return;
+    }
+    styleNeeded = YES;
+    if (flushing) return;
+    // During Core Animation's own layout the run loop comes too late.
+    static BOOL requested = NO;
+    SEL add = NSSelectorFromString(@"addCommitHandler:forPhase:");
+    if (requested || ![CATransaction respondsToSelector:add]) return;
+    requested = ((BOOL (*)(id, SEL, dispatch_block_t, NSInteger))objc_msgSend)([CATransaction class], add, ^{
+        requested = NO;
+        if (styleNeeded) C9FlushStyling();
+    }, 1); // before the commit, after the layout
+}
+
+static void C9AddCallScreen(UIView *root) {
     if (!moduleOn || !root) return;
-    if ([objc_getAssociatedObject(root, kStylePendingKey) boolValue]) return;
-    objc_setAssociatedObject(root, kStylePendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    double last = [objc_getAssociatedObject(root, kStyleTimeKey) doubleValue];
-    double wait = MAX(0.0, 0.1 - (CFAbsoluteTimeGetCurrent() - last));
-    __weak UIView *weakRoot = root;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIView *view = weakRoot;
-        if (!view) return;
-        objc_setAssociatedObject(view, kStylePendingKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, kStyleTimeKey, @(CFAbsoluteTimeGetCurrent()), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!moduleOn) return;
-        if (!styledRoots) styledRoots = [NSHashTable weakObjectsHashTable];
-        [styledRoots addObject:view];
-        C9StyleNow(view);
-    });
+    if (!styledRoots) styledRoots = [NSHashTable weakObjectsHashTable];
+    [styledRoots addObject:root];
+    C9NeedsStyling();
 }
 
-// Tapping Mute, Speaker or Keypad does not always lay out the whole screen, so
-// every styled screen is looked at again: at once, and when animations are over.
+static void C9StartStyling(void) {
+    // Core Animation's own observer has order 2000000.
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting | kCFRunLoopExit, true, 1999900, ^(CFRunLoopObserverRef o, CFRunLoopActivity activity) {
+        C9FlushStyling();
+    });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+    CFRelease(observer);
+}
+
+// Now, and again when animations are over.
 static void C9RestyleSoon(void) {
     if (!moduleOn || !styledRoots.count) return;
-    for (UIView *root in styledRoots.allObjects) if (root.window) C9ScheduleCallStyling(root);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        for (UIView *root in styledRoots.allObjects) if (root.window) C9ScheduleCallStyling(root);
-    });
+    C9NeedsStyling();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9NeedsStyling(); });
+}
+
+// The parts of the call screen whose layout can undo the styling.
+static BOOL C9IsCallPart(Class viewClass) {
+    static NSMapTable<Class, NSNumber *> *known;
+    if (!known) known = [NSMapTable strongToStrongObjectsMapTable];
+    NSNumber *value = [known objectForKey:viewClass];
+    if (!value) {
+        NSString *name = NSStringFromClass(viewClass);
+        BOOL part = NO;
+        for (NSString *piece in @[@"AudioCallControls", @"AudioControlsButton", @"CallParticipant", @"PHBottomBar"]) part = part || [name containsString:piece];
+        value = @(part);
+        [known setObject:value forKey:viewClass];
+    }
+    return value.boolValue;
 }
 
 %group C9Call
 
 %hook UIView
+- (void)layoutSublayersOfLayer:(CALayer *)layer {
+    %orig;
+    if (!moduleOn || ![NSThread isMainThread] || !self.window || !C9IsCallPart(object_getClass(self))) return;
+    UIView *root = C9FullScreenAncestor(self, self.window);
+    if (root != self.window) C9AddCallScreen(root);
+}
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     NSHashTable<UIView *> *moved = objc_getAssociatedObject(self, kMovedViewsKey);
     if (moved.count) {
@@ -1253,6 +1436,28 @@ static void C9RestyleSoon(void) {
         }
     }
     return %orig;
+}
+%end
+
+%hook UILabel
+- (void)setFont:(UIFont *)font {
+    if (objc_getAssociatedObject(self, kLabelWeightKey)) {
+        if (font) [savedFonts setObject:font forKey:self];
+        C9NeedsStyling();
+    }
+    %orig(C9FontForLabel(self, font));
+}
+- (void)setAttributedText:(NSAttributedString *)text {
+    if (!text.length || !objc_getAssociatedObject(self, kLabelWeightKey)) {
+        %orig;
+        return;
+    }
+    NSMutableAttributedString *changed = [text mutableCopy];
+    [text enumerateAttribute:NSFontAttributeName inRange:NSMakeRange(0, text.length) options:0 usingBlock:^(UIFont *font, NSRange range, BOOL *stop) {
+        if (font) [changed addAttribute:NSFontAttributeName value:C9FontForLabel(self, font) range:range];
+    }];
+    C9NeedsStyling();
+    %orig(changed);
 }
 %end
 
@@ -1287,7 +1492,7 @@ static void C9RestyleSoon(void) {
     // so they jumped between two places, and put a dark band behind them.
     CGSize window = root.window.bounds.size;
     if (!root.window || root.bounds.size.width < window.width * 0.9 || root.bounds.size.height < window.height * 0.9) return;
-    C9ScheduleCallStyling(root);
+    C9AddCallScreen(root);
     if (dumpArmed) {
         dumpArmed = NO;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9WriteCallDump(root); });
@@ -1329,6 +1534,7 @@ static void C9OpenPhone(CFNotificationCenterRef center, void *observer, CFString
     C9CallLog(@"settings read: %lu, wallpaper: %lu bytes (%@), own icons: %@", (unsigned long)keys.count, (unsigned long)C9CallPicture().length,
               C9SettingData(@"callWallpaperImage") ? @"settings" : @"file", C9SettingData(kIconImagesKey) ? @"yes" : @"no");
     %init(C9Call);
+    C9StartStyling();
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         NSString *before = C9CallSettingsSignature();
         C9CallReadSettings();
@@ -1336,7 +1542,8 @@ static void C9OpenPhone(CFNotificationCenterRef center, void *observer, CFString
         // happen together, so the system layout is not seen in between.
         if (![before isEqualToString:C9CallSettingsSignature()]) C9RestoreAllCallScreens();
         if (!moduleOn) return;
-        for (UIView *root in styledRoots.allObjects) if (root.window) C9StyleNow(root);
+        C9NeedsStyling();
+        C9FlushStyling();
     }];
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, C9CallDumpArmed,
                                     CFSTR(C9_NOTIFY_CALL_DUMP_ARM), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
