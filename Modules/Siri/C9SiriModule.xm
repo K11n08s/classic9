@@ -3,7 +3,7 @@
 // covered the whole screen with a dark blur, greeted you with centered thin
 // text and drew a colorful wave at the bottom. The window and the orb live in
 // SpringBoard, where this module adds the backdrop; the texts and cards are
-// drawn by SiriViewService, where the module restyles them.
+// drawn by the Siri app, where the module restyles them.
 
 #import "C9Core.h"
 #import <objc/runtime.h>
@@ -23,6 +23,16 @@ static BOOL systemWave;
 static BOOL logEnabled;
 
 static void C9SiriLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+
+// Siri's interface runs in an app of its own: /Applications/Siri.app/Siri
+// (com.apple.siri) since iOS 16, SiriViewService before.
+static BOOL C9IsSiriProcess(void) {
+    return [@[@"com.apple.siri", @"com.apple.SiriViewService"] containsObject:[NSBundle mainBundle].bundleIdentifier ?: @""];
+}
+
+static BOOL C9IsSiriProcessName(const char *name) {
+    return strcmp(name, "Siri") == 0 || strcmp(name, "SiriViewService") == 0;
+}
 
 // iOS 9 greeted you in its own language and broke the line itself. A text
 // typed in the settings is used as it is.
@@ -461,7 +471,7 @@ static BOOL C9IsOrbView(UIView *view) {
 
 // What the module found and did, for problems that only show on a device:
 // /var/mobile/Documents/classic9-siri-log.txt, written by SpringBoard.
-// Siri's interface runs in SiriViewService, which may neither read the settings
+// Siri's interface runs in the Siri app, which may neither read the settings
 // nor write files for others. Darwin notification states work in every process,
 // so they carry the settings there and its progress and log back.
 // Only the length of texts is logged, never what was said.
@@ -544,6 +554,8 @@ static void C9DescribeSiriView(UIView *view, NSInteger depth, NSMutableString *o
     if (view.hidden) [out appendString:@" hidden"];
     if (view.alpha < 0.99) [out appendFormat:@" alpha=%.2f", view.alpha];
     if (view.clipsToBounds) [out appendString:@" clips"];
+    if (view.maskView || view.layer.mask) [out appendFormat:@" mask=%@", view.maskView ? [view.maskView class] : [view.layer.mask class]];
+    if (view.layer.compositingFilter) [out appendFormat:@" filter=%@", view.layer.compositingFilter];
     if (!CGAffineTransformIsIdentity(view.transform)) [out appendFormat:@" moved=%.0f,%.0f", view.transform.tx, view.transform.ty];
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *label = (UILabel *)view;
@@ -602,13 +614,13 @@ static void C9ReceiveSiriReport(void) {
     siriReport = text ?: @"the report arrived damaged";
 }
 
-// The newest crash report of SiriViewService, reduced to what names the cause.
+// The newest crash report of the Siri app, reduced to what names the cause.
 static NSString *C9SiriCrashSummary(void) {
     NSString *folder = @"/var/mobile/Library/Logs/CrashReporter";
     NSString *newest = nil;
     NSDate *newestDate = nil;
     for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]) {
-        if (![name hasPrefix:@"SiriViewService"] || ![name hasSuffix:@".ips"]) continue;
+        if ((![name hasPrefix:@"Siri-"] && ![name hasPrefix:@"SiriViewService-"]) || ![name hasSuffix:@".ips"]) continue;
         NSString *path = [folder stringByAppendingPathComponent:name];
         NSDate *date = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil].fileModificationDate;
         if (!date || (newestDate && [date compare:newestDate] != NSOrderedDescending)) continue;
@@ -669,7 +681,7 @@ static void C9WriteSiriLog(void) {
 
 // iOS 17 shows what you said and Siri's answer in a gray platter above the
 // orb. iOS 9 wrote them straight onto the dark background in large thin white
-// text at the top. Both live in SiriViewService:
+// text at the top. Both live in the Siri app:
 //   SiriSharedUICompactView
 //     SiriSharedUICompactResultView          cards, such as the weather
 //     SiriSharedUICompactConversationView
@@ -700,6 +712,8 @@ static void C9WriteSiriLog(void) {
 - (void)setTextColor:(UIColor *)color;
 - (void)setStartTextColor:(UIColor *)color;
 - (void)setEndTextColor:(UIColor *)color;
+@end
+@interface SiriSharedUIDeviceMotionEffectView : UIView
 @end
 @interface PLPlatterView : UIView
 - (UIView *)backgroundView;
@@ -773,6 +787,30 @@ static void C9LayoutUserText(UIView *utterance) {
         quotes[0].frame = CGRectMake(open.x - size.width, open.y, size.width, size.height);
         quotes[1].frame = CGRectMake(close.x, close.y, quotes[1].bounds.size.width, size.height);
     }];
+}
+
+// iOS 17 colors the answer: a view with moving colors shows through the letters.
+// White laid over those colors turns the letters white. Without a mask it would
+// be a white block, so then nothing is added.
+static const void *kWhiteKey = &kWhiteKey;
+
+static void C9WhitenAnswer(UIView *utterance) {
+    UIView *colors = C9ObjectIvar(utterance, "_deviceMotionEffectView");
+    if (![colors isKindOfClass:[UIView class]]) return;
+    UIView *white = objc_getAssociatedObject(colors, kWhiteKey);
+    BOOL masked = colors.maskView || colors.layer.mask;
+    if (masked && !white) {
+        white = [[UIView alloc] initWithFrame:colors.bounds];
+        white.backgroundColor = [UIColor whiteColor];
+        white.userInteractionEnabled = NO;
+        white.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [colors addSubview:white];
+        objc_setAssociatedObject(colors, kWhiteKey, white, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!white) return;
+    if (white.hidden == masked) white.hidden = !masked;
+    if (!CGRectEqualToRect(white.frame, colors.bounds)) white.frame = colors.bounds;
+    if (colors.subviews.lastObject != white) [colors bringSubviewToFront:white];
 }
 
 static BOOL C9HasSiriText(SiriSharedUICompactConversationView *view) {
@@ -880,6 +918,7 @@ static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
         if (![label.textColor isEqual:white]) label.textColor = white;
         if (label.textAlignment == NSTextAlignmentCenter) label.textAlignment = NSTextAlignmentNatural;
     }
+    C9WhitenAnswer(self);
 }
 %end
 
@@ -958,7 +997,7 @@ static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
 %end
 
 static void C9StartSiriText(void) {
-    // Usually linked by SiriViewService already.
+    // Usually linked by the Siri app already.
     dlopen("/System/Library/PrivateFrameworks/SiriSharedUI.framework/SiriSharedUI", RTLD_LAZY);
     NSDictionary<NSString *, NSArray<NSString *> *> *expected = @{
         @"SiriSharedUICompactView": @[@"conversationView", @"snippetView", @"alwaysShowRecognizedSpeech", @"conversationViewShouldAlwaysShowSpeechFeedback:"],
@@ -998,7 +1037,7 @@ static void C9LogSiriFonts(void) {
 static BOOL siriSafe;
 static int settingsToken = -1;
 
-// SpringBoard: the settings in the form SiriViewService can read.
+// SpringBoard: the settings in the form the Siri app can read.
 static void C9PublishSiriSettings(void) {
     uint64_t state = C9SiriSettingsValid;
     if (C9TweakEnabled() && C9SettingBool(@"siriEnabled", YES)) state |= C9SiriModuleOn;
@@ -1083,7 +1122,7 @@ static void C9FollowSiriProcess(UIWindow *window) {
 
 #pragma mark - Start
 
-// A respring leaves SiriViewService running with the old tweak and the old
+// A respring leaves the Siri app running with the old tweak and the old
 // settings. It is ended once when SpringBoard starts; iOS starts it again.
 static void C9EndSiriProcess(void) {
     int query[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
@@ -1097,7 +1136,7 @@ static void C9EndSiriProcess(void) {
     if (!list) return;
     if (sysctl(query, 4, list, &size, NULL, 0) == 0) {
         for (size_t i = 0; i < size / sizeof(struct kinfo_proc); i++) {
-            if (strcmp(list[i].kp_proc.p_comm, "SiriViewService") != 0) continue;
+            if (!C9IsSiriProcessName(list[i].kp_proc.p_comm)) continue;
             int result = kill(list[i].kp_proc.p_pid, SIGKILL);
             C9SiriLog(@"old Siri process %@", result == 0 ? @"ended" : @"could not be ended");
         }
@@ -1105,7 +1144,7 @@ static void C9EndSiriProcess(void) {
     free(list);
 }
 
-// SiriViewService does as little as possible while it starts. The voice level
+// The Siri app does as little as possible while it starts. The voice level
 // and the orb belong to SpringBoard and are not touched here.
 static void C9StartInSiriProcess(void) {
     uint64_t settings = C9GetState(kSiriSettingsName);
@@ -1133,7 +1172,7 @@ static void C9StartInSiriProcess(void) {
 %ctor {
     if (!C9IsSpringBoard()) {
         // The all-in-one package also loads into the call screen.
-        if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.SiriViewService"]) C9StartInSiriProcess();
+        if (C9IsSiriProcess()) C9StartInSiriProcess();
         return;
     }
     logEnabled = C9SettingBool(@"siriLog", YES);

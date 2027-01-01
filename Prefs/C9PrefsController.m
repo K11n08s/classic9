@@ -154,7 +154,7 @@ static UIColor *C9Color(NSString *hex) {
         // The call screen and Siri run in their own processes, which a respring does not restart.
         const char *calls[] = {"killall", "-9", "InCallService", NULL};
         posix_spawn(&pid, ROOT_PATH("/usr/bin/killall"), NULL, NULL, (char *const *)calls, NULL);
-        const char *siri[] = {"killall", "-9", "SiriViewService", NULL};
+        const char *siri[] = {"killall", "-9", "Siri", "SiriViewService", NULL};
         posix_spawn(&pid, ROOT_PATH("/usr/bin/killall"), NULL, NULL, (char *const *)siri, NULL);
         const char *args[] = {"killall", "-9", "SpringBoard", NULL};
         posix_spawn(&pid, ROOT_PATH("/usr/bin/killall"), NULL, NULL, (char *const *)args, NULL);
