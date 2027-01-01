@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <notify.h>
 #import <objc/message.h>
 #import <signal.h>
@@ -459,13 +460,63 @@ static BOOL C9IsOrbView(UIView *view) {
 #pragma mark - Log
 
 // What the module found and did, for problems that only show on a device:
-// /var/mobile/Documents/classic9-siri-log.txt
-// Siri's interface runs in SiriViewService, which may not write to Documents,
-// so it leaves its part in its temporary folder and SpringBoard collects it.
+// /var/mobile/Documents/classic9-siri-log.txt, written by SpringBoard.
+// Siri's interface runs in SiriViewService, which may neither read the settings
+// nor write files for others. Darwin notification states work in every process,
+// so they carry the settings there and its progress and log back.
 // Only the length of texts is logged, never what was said.
-static NSString *const kSiriPartName = @"classic9-siri-part.txt";
-#define C9_NOTIFY_SIRI_FILES "com.classic9/siriFiles"
-#define C9_NOTIFY_SIRI_TEXT  "com.classic9/siriText"
+#define C9_NOTIFY_SIRI_LOADED   "com.classic9/siriLoaded"
+#define C9_NOTIFY_SIRI_REPORT   "com.classic9/siriReport"
+#define C9_NOTIFY_SIRI_TEXT     "com.classic9/siriText"
+static const char *kSiriSettingsName = "com.classic9/siriSettings";
+static const char *kSiriStatusName = "com.classic9/siriStatus";
+
+enum { // kSiriSettingsName
+    C9SiriSettingsValid = 1 << 0,
+    C9SiriModuleOn = 1 << 1,
+    C9SiriTextOn = 1 << 2,
+    C9SiriTextAtTop = 1 << 3,
+    C9SiriLogOn = 1 << 4,
+    C9SiriSafe = 1 << 5, // the last try crashed: leave Siri alone
+};
+
+// How far the Siri process came; the last one before a crash stays readable.
+typedef NS_ENUM(NSUInteger, C9SiriStage) {
+    C9SiriStageNone,
+    C9SiriStageLoaded,
+    C9SiriStageClassesFound,
+    C9SiriStageHooked,
+    C9SiriStageRunning,
+    C9SiriStageText,
+    C9SiriStageLeftAlone,
+};
+
+// The name lives as long as one process holds a token, so tokens are kept.
+static void C9SetState(const char *name, int *token, uint64_t state) {
+    if (*token < 0 && notify_register_check(name, token) != NOTIFY_STATUS_OK) {
+        *token = -1;
+        return;
+    }
+    notify_set_state(*token, state);
+}
+
+static uint64_t C9GetState(const char *name) {
+    int token = -1;
+    uint64_t state = 0;
+    if (notify_register_check(name, &token) != NOTIFY_STATUS_OK) return 0;
+    notify_get_state(token, &state);
+    notify_cancel(token);
+    return state;
+}
+
+static int statusToken = -1;
+
+static void C9SiriReached(C9SiriStage stage) {
+    static C9SiriStage reached;
+    if (stage <= reached) return;
+    reached = stage;
+    C9SetState(kSiriStatusName, &statusToken, (uint64_t)stage | ((uint64_t)getpid() << 8));
+}
 
 static NSMutableArray<NSString *> *logLines;
 
@@ -503,36 +554,114 @@ static void C9DescribeSiriView(UIView *view, NSInteger depth, NSMutableString *o
     for (UIView *subview in view.subviews) C9DescribeSiriView(subview, depth + 1, out);
 }
 
-// Siri process: writes its part and tells SpringBoard.
-static void C9WriteSiriPart(NSString *layout) {
-    if (!logEnabled) return;
-    NSMutableString *out = [NSMutableString stringWithFormat:@"written %@\n%@", [NSDate date], [logLines componentsJoinedByString:@"\n"] ?: @""];
-    if (layout) [out appendFormat:@"\n\n%@", layout];
-    [out writeToFile:[NSTemporaryDirectory() stringByAppendingPathComponent:kSiriPartName] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    notify_post(C9_NOTIFY_SIRI_FILES);
+static const NSUInteger kReportStates = 512; // 8 bytes each
+
+static NSString *C9ReportName(NSUInteger index) {
+    return [NSString stringWithFormat:@"com.classic9/siriReport.%lu", (unsigned long)index];
 }
 
-// SpringBoard: joins its own lines and the part of the Siri process.
+// Siri process: hands its lines to SpringBoard. State 0 holds the length.
+static void C9SendSiriReport(NSString *layout) {
+    if (!logEnabled) return;
+    NSMutableString *text = [NSMutableString stringWithString:[logLines componentsJoinedByString:@"\n"] ?: @""];
+    if (layout) [text appendFormat:@"\n\n%@", layout];
+    NSData *data = nil;
+    while (YES) {
+        data = [[text dataUsingEncoding:NSUTF8StringEncoding] compressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+        if (!data.length) return;
+        if (data.length <= (kReportStates - 1) * 8) break;
+        [text deleteCharactersInRange:NSMakeRange(text.length * 3 / 4, text.length - text.length * 3 / 4)];
+    }
+    static int tokens[kReportStates];
+    static BOOL prepared;
+    if (!prepared) {
+        for (NSUInteger i = 0; i < kReportStates; i++) tokens[i] = -1;
+        prepared = YES;
+    }
+    C9SetState(C9ReportName(0).UTF8String, &tokens[0], data.length);
+    for (NSUInteger i = 0; i * 8 < data.length; i++) {
+        uint64_t piece = 0;
+        [data getBytes:&piece range:NSMakeRange(i * 8, MIN((NSUInteger)8, data.length - i * 8))];
+        C9SetState(C9ReportName(i + 1).UTF8String, &tokens[i + 1], piece);
+    }
+    notify_post(C9_NOTIFY_SIRI_REPORT);
+}
+
+static NSString *siriReport;
+
+static void C9ReceiveSiriReport(void) {
+    NSUInteger length = (NSUInteger)C9GetState(C9ReportName(0).UTF8String);
+    if (length == 0 || length > (kReportStates - 1) * 8) return;
+    NSMutableData *data = [NSMutableData dataWithLength:length];
+    for (NSUInteger i = 0; i * 8 < length; i++) {
+        uint64_t piece = C9GetState(C9ReportName(i + 1).UTF8String);
+        [data replaceBytesInRange:NSMakeRange(i * 8, MIN((NSUInteger)8, length - i * 8)) withBytes:&piece];
+    }
+    NSData *plain = [data decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    NSString *text = plain ? [[NSString alloc] initWithData:plain encoding:NSUTF8StringEncoding] : nil;
+    siriReport = text ?: @"the report arrived damaged";
+}
+
+// The newest crash report of SiriViewService, reduced to what names the cause.
+static NSString *C9SiriCrashSummary(void) {
+    NSString *folder = @"/var/mobile/Library/Logs/CrashReporter";
+    NSString *newest = nil;
+    NSDate *newestDate = nil;
+    for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:folder error:nil]) {
+        if (![name hasPrefix:@"SiriViewService"] || ![name hasSuffix:@".ips"]) continue;
+        NSString *path = [folder stringByAppendingPathComponent:name];
+        NSDate *date = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil].fileModificationDate;
+        if (!date || (newestDate && [date compare:newestDate] != NSOrderedDescending)) continue;
+        newest = path;
+        newestDate = date;
+    }
+    if (!newest) return @"none";
+    NSMutableString *out = [NSMutableString stringWithFormat:@"%@\n", newest.lastPathComponent];
+    NSString *text = [NSString stringWithContentsOfFile:newest encoding:NSUTF8StringEncoding error:nil];
+    // The first line is a header; the report itself is the JSON after it.
+    NSRange line = [text ?: @"" rangeOfString:@"\n"];
+    NSData *json = line.location == NSNotFound ? nil : [[text substringFromIndex:line.location + 1] dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *report = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
+    if (![report isKindOfClass:[NSDictionary class]]) return [out stringByAppendingString:@"not readable"];
+    [out appendFormat:@"exception: %@\ntermination: %@\n", report[@"exception"], report[@"termination"]];
+
+    NSArray *images = report[@"usedImages"];
+    void (^describe)(NSString *, NSArray *) = ^(NSString *title, NSArray *frames) {
+        if (![frames isKindOfClass:[NSArray class]] || !frames.count) return;
+        [out appendFormat:@"%@:\n", title];
+        NSUInteger shown = 0;
+        for (NSDictionary *frame in frames) {
+            if (![frame isKindOfClass:[NSDictionary class]] || shown++ >= 30) break;
+            NSUInteger index = [frame[@"imageIndex"] unsignedIntegerValue];
+            NSDictionary *image = [images isKindOfClass:[NSArray class]] && index < images.count ? images[index] : nil;
+            [out appendFormat:@"  %@ +%@ %@\n", [image isKindOfClass:[NSDictionary class]] ? image[@"name"] : @"?", frame[@"imageOffset"], frame[@"symbol"] ?: @""];
+        }
+    };
+    describe(@"exception thrown at", report[@"lastExceptionBacktrace"]);
+    NSArray *threads = report[@"threads"];
+    NSUInteger faulting = [report[@"faultingThread"] unsignedIntegerValue];
+    if ([threads isKindOfClass:[NSArray class]] && faulting < threads.count && [threads[faulting] isKindOfClass:[NSDictionary class]]) {
+        describe(@"crashed at", threads[faulting][@"frames"]);
+    }
+    return out;
+}
+
+static NSString *C9SiriStatusText(void) {
+    uint64_t state = C9GetState(kSiriStatusName);
+    NSArray<NSString *> *names = @[@"classic9 was never loaded there", @"loaded", @"Siri classes found", @"text changes installed",
+                                   @"running", @"showing text", @"left alone after a crash"];
+    NSUInteger stage = (NSUInteger)(state & 0xFF);
+    pid_t pid = (pid_t)(state >> 8);
+    BOOL alive = pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
+    return [NSString stringWithFormat:@"%@%@", stage < names.count ? names[stage] : @"?",
+        stage == C9SiriStageNone ? @"" : [NSString stringWithFormat:@", process %d %@", pid, alive ? @"is running" : @"has ended"]];
+}
+
 static void C9WriteSiriLog(void) {
     if (!logEnabled) return;
-    NSMutableArray<NSString *> *folders = [NSMutableArray array];
-    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
-    SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
-    if ([proxyClass respondsToSelector:factory]) {
-        id proxy = ((id (*)(id, SEL, NSString *))objc_msgSend)(proxyClass, factory, @"com.apple.SiriViewService");
-        SEL container = NSSelectorFromString(@"dataContainerURL");
-        NSURL *url = [proxy respondsToSelector:container] ? ((id (*)(id, SEL))objc_msgSend)(proxy, container) : nil;
-        if (url.path) [folders addObject:[url.path stringByAppendingPathComponent:@"tmp"]];
-    }
-    [folders addObjectsFromArray:@[@"/var/mobile/tmp", @"/tmp", NSTemporaryDirectory()]];
-    NSString *part = nil;
-    for (NSString *folder in folders) {
-        part = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:kSiriPartName] encoding:NSUTF8StringEncoding error:nil];
-        if (part) break;
-    }
-    NSString *text = [NSString stringWithFormat:@"classic9 Siri log\niOS %@\n%@\n\n=== SpringBoard ===\n%@\n\n=== Siri process ===\n%@\n",
+    NSString *text = [NSString stringWithFormat:@"classic9 Siri log\niOS %@\n%@\n\n=== SpringBoard ===\n%@\n\n=== Siri process ===\nstatus: %@\n%@\n\n=== Last crash of the Siri process ===\n%@\n",
         UIDevice.currentDevice.systemVersion, [NSDate date], [logLines componentsJoinedByString:@"\n"] ?: @"",
-        part ?: [NSString stringWithFormat:@"nothing found in:\n%@", [folders componentsJoinedByString:@"\n"]]];
+        C9SiriStatusText(), siriReport ?: @"no report", C9SiriCrashSummary()];
     [text writeToFile:@"/var/mobile/Documents/classic9-siri-log.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
@@ -711,6 +840,7 @@ static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
     C9UpdatePlatter(view);
     C9PlaceConversation(view);
     if (!view.window || !C9HasSiriText(view)) return;
+    C9SiriReached(C9SiriStageText);
 
     static CFAbsoluteTime lastPost;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -729,7 +859,7 @@ static void C9ConversationLaidOut(SiriSharedUICompactConversationView *view) {
         if (!window) return;
         NSMutableString *layout = [NSMutableString stringWithFormat:@"layout, safe top %.0f:\n", window.safeAreaInsets.top];
         C9DescribeSiriView(window, 0, layout);
-        C9WriteSiriPart(layout);
+        C9SendSiriReport(layout);
     });
 }
 
@@ -846,14 +976,73 @@ static void C9StartSiriText(void) {
         }
         C9SiriLog(@"%@: %@", name, !cls ? @"class not found" : (missing.count ? [@"missing " stringByAppendingString:[missing componentsJoinedByString:@", "]] : @"ok"));
     }
-    // Apple's own sizes, to compare with ours.
+    if (complete) C9SiriReached(C9SiriStageClassesFound);
+    if (complete) {
+        %init(C9SiriText);
+        C9SiriReached(C9SiriStageHooked);
+    }
+    C9SiriLog(@"iOS 9 text %@", complete ? @"on" : @"off");
+}
+
+// Apple's own sizes, to compare with ours.
+static void C9LogSiriFonts(void) {
     for (NSString *name in @[@"siriui_userUtteranceFont", @"siriui_serverUtteranceFont"]) {
         SEL selector = NSSelectorFromString(name);
         UIFont *font = [UIFont respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)([UIFont class], selector) : nil;
         C9SiriLog(@"%@: %@ %.1f", name, font.fontName ?: @"none", font.pointSize);
     }
-    if (complete) %init(C9SiriText);
-    C9SiriLog(@"iOS 9 text %@", complete ? @"on" : @"off");
+}
+
+#pragma mark - Watching the Siri process
+
+static BOOL siriSafe;
+static int settingsToken = -1;
+
+// SpringBoard: the settings in the form SiriViewService can read.
+static void C9PublishSiriSettings(void) {
+    uint64_t state = C9SiriSettingsValid;
+    if (C9TweakEnabled() && C9SettingBool(@"siriEnabled", YES)) state |= C9SiriModuleOn;
+    if (C9SettingBool(@"siriClassicText", YES)) state |= C9SiriTextOn;
+    if (C9SettingBool(@"siriTextAtTop", YES)) state |= C9SiriTextAtTop;
+    if (C9SettingBool(@"siriLog", YES)) state |= C9SiriLogOn;
+    if (siriSafe) state |= C9SiriSafe;
+    C9SetState(kSiriSettingsName, &settingsToken, state);
+}
+
+// Siri matters more than its looks: when its process ends while Siri is being
+// used, the next one starts without the text changes, until the next respring.
+static void C9SiriProcessFailed(NSString *how) {
+    if (siriSafe) return;
+    siriSafe = YES;
+    C9SiriLog(@"%@ (%@); Siri is left alone until the next respring", how, C9SiriStatusText());
+    C9PublishSiriSettings();
+}
+
+static void C9SiriProcessLoaded(void) {
+    C9SiriLog(@"classic9 loaded in the Siri process");
+    static CFAbsoluteTime lastLoad;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (lastLoad > 0.0 && now - lastLoad < 10.0) C9SiriProcessFailed(@"the Siri process started twice in a row");
+    lastLoad = now;
+}
+
+static void C9FollowSiriProcess(UIWindow *window) {
+    __weak UIWindow *weakWindow = window;
+    C9WriteSiriLog();
+    for (NSNumber *delay in @[@4, @12]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            uint64_t state = C9GetState(kSiriStatusName);
+            pid_t pid = (pid_t)(state >> 8);
+            if (pid > 0 && weakWindow && !weakWindow.hidden && kill(pid, 0) != 0 && errno == ESRCH) C9SiriProcessFailed(@"the Siri process ended");
+            if (logEnabled && delay.intValue == 4 && weakWindow && !weakWindow.hidden) {
+                NSMutableString *layout = [NSMutableString string];
+                C9DescribeSiriView(weakWindow, 0, layout);
+                C9SiriLog(@"window after 4 s:\n%@", layout);
+            }
+            // A crash report takes a few seconds to appear.
+            C9WriteSiriLog();
+        });
+    }
 }
 
 #pragma mark - Hooks
@@ -881,7 +1070,7 @@ static void C9StartSiriText(void) {
         C9FindLevelMethods();
         C9LayoutSiriBackdrop(self, YES);
         C9SiriLog(@"Siri opened in %@", NSStringFromClass([self class]));
-        C9WriteSiriLog();
+        C9FollowSiriProcess(self);
     }
 }
 - (void)layoutSubviews {
@@ -916,33 +1105,58 @@ static void C9EndSiriProcess(void) {
     free(list);
 }
 
+// SiriViewService does as little as possible while it starts. The voice level
+// and the orb belong to SpringBoard and are not touched here.
+static void C9StartInSiriProcess(void) {
+    uint64_t settings = C9GetState(kSiriSettingsName);
+    if (!(settings & C9SiriSettingsValid)) settings = C9SiriModuleOn | C9SiriTextOn | C9SiriTextAtTop | C9SiriLogOn;
+    if (!(settings & C9SiriModuleOn)) return;
+    if (settings & C9SiriSafe) {
+        C9SiriReached(C9SiriStageLeftAlone);
+        return;
+    }
+    C9SiriReached(C9SiriStageLoaded);
+    notify_post(C9_NOTIFY_SIRI_LOADED);
+    logEnabled = (settings & C9SiriLogOn) != 0;
+    textAtTop = (settings & C9SiriTextAtTop) != 0;
+    C9SiriLog(@"loaded in %@, settings %llx", [NSBundle mainBundle].bundleIdentifier, settings);
+    if (settings & C9SiriTextOn) C9StartSiriText();
+    else C9SiriLog(@"iOS 9 text is turned off in the settings");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        C9SiriReached(C9SiriStageRunning);
+        C9SendSiriReport(nil); // once before the fonts, in case they fail
+        C9LogSiriFonts();
+        C9SendSiriReport(nil);
+    });
+}
+
 %ctor {
+    if (!C9IsSpringBoard()) {
+        // The all-in-one package also loads into the call screen.
+        if ([[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.SiriViewService"]) C9StartInSiriProcess();
+        return;
+    }
     logEnabled = C9SettingBool(@"siriLog", YES);
-    if (C9IsSpringBoard()) C9EndSiriProcess();
-    else if (C9IsInCallService()) return; // the all-in-one package loads there too
+    C9SetState(kSiriStatusName, &statusToken, C9SiriStageNone);
+    C9PublishSiriSettings();
+    C9EndSiriProcess();
     if (!C9TweakEnabled() || !C9SettingBool(@"siriEnabled", YES)) return;
 
     if (C9SettingBool(@"siriHideOrb", YES)) %init(C9SiriOrb);
-    textAtTop = C9SettingBool(@"siriTextAtTop", YES);
-    if (!C9IsSpringBoard()) {
-        C9SiriLog(@"loaded in %@", [NSBundle mainBundle].bundleIdentifier);
-        if (C9SettingBool(@"siriClassicText", YES)) C9StartSiriText();
-        else C9SiriLog(@"iOS 9 text is turned off in the settings");
-    }
     // Siri frameworks may load late, so look again after a while.
     C9FindLevelMethods();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9FindLevelMethods(); });
-    if (!C9IsSpringBoard()) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ C9WriteSiriPart(nil); });
-        return;
-    }
-
     C9SiriReadSettings();
     %init(C9Siri);
     int token = 0;
     notify_register_dispatch(C9_NOTIFY_SIRI_TEXT, &token, dispatch_get_main_queue(), ^(int t) { C9HidePrompt(); });
-    notify_register_dispatch(C9_NOTIFY_SIRI_FILES, &token, dispatch_get_main_queue(), ^(int t) { C9WriteSiriLog(); });
+    notify_register_dispatch(C9_NOTIFY_SIRI_LOADED, &token, dispatch_get_main_queue(), ^(int t) { C9SiriProcessLoaded(); });
+    notify_register_dispatch(C9_NOTIFY_SIRI_REPORT, &token, dispatch_get_main_queue(), ^(int t) {
+        C9ReceiveSiriReport();
+        C9WriteSiriLog();
+    });
     [[NSNotificationCenter defaultCenter] addObserverForName:C9SettingsDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         C9SiriReadSettings();
+        C9PublishSiriSettings();
     }];
 }
